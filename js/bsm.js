@@ -1,52 +1,57 @@
-// ---------- Black-Scholes-Merton engine ----------
-const SQ2PI = Math.sqrt(2 * Math.PI);
+// Black-Scholes-Merton engine with continuous dividend yield q.
+// Pure math: no DOM. Loaded by index.html as a classic script, and by test/ through module.exports.
+
+const SQRT_2PI = Math.sqrt(2 * Math.PI);
+
+/** Standard normal PDF n(x). */
 function npdf(x) {
-  return Math.exp(-0.5 * x * x) / SQ2PI;
+  return Math.exp(-0.5 * x * x) / SQRT_2PI;
 }
+
+// Coefficients of the Chebyshev fit for erfc in Numerical Recipes ("erfcc"), lowest power first.
+// Fractional error below 1.2e-7 everywhere.
+const ERFC_COEFS = [
+  -1.26551223, 1.00002368, 0.37409196, 0.09678418, -0.18628806, 0.27886807, -1.13520398, 1.48851587,
+  -0.82215223, 0.17087277,
+];
+
+/** Standard normal CDF N(x), via N(x) = erfc(-x / sqrt 2) / 2. */
 function ncdf(x) {
-  // Cody-style rational approx via erfc (W. J. Cody / Numerical Recipes erfc, |err| < 1.2e-7)
   const z = Math.abs(x) / Math.SQRT2;
   const t = 1 / (1 + 0.5 * z);
-  const r =
-    t *
-    Math.exp(
-      -z * z -
-        1.26551223 +
-        t *
-          (1.00002368 +
-            t *
-              (0.37409196 +
-                t *
-                  (0.09678418 +
-                    t *
-                      (-0.18628806 +
-                        t *
-                          (0.27886807 +
-                            t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))),
-    );
-  return x >= 0 ? 1 - 0.5 * r : 0.5 * r;
+  let poly = 0;
+  for (let i = ERFC_COEFS.length - 1; i >= 0; i--) poly = poly * t + ERFC_COEFS[i];
+  const erfc = t * Math.exp(-z * z + poly);
+  return x >= 0 ? 1 - 0.5 * erfc : 0.5 * erfc;
 }
-// p = {S, K, T, sig, r, q}; returns raw (unscaled) greeks for call (c) and put (p)
+
+/**
+ * All Greeks for a call and a put.
+ * @param {{S:number, K:number, T:number, sig:number, r:number, q:number}} p  T in years; sig, r, q as decimals
+ * @returns {{c: object, p: object, d1: number, d2: number}}  raw (unscaled) values, keyed like GREEKS in meta.js
+ */
 function bsm(p) {
-  const S = Math.max(p.S, 1e-8),
-    K = Math.max(p.K, 1e-8);
-  const T = Math.max(p.T, 1e-6),
-    s = Math.max(p.sig, 1e-6),
-    r = p.r,
-    q = p.q;
-  const sT = Math.sqrt(T),
-    vs = s * sT;
+  // clamp so the formulas stay finite at the edges of the sliders
+  const S = Math.max(p.S, 1e-8);
+  const K = Math.max(p.K, 1e-8);
+  const T = Math.max(p.T, 1e-6);
+  const s = Math.max(p.sig, 1e-6);
+  const { r, q } = p;
+
+  const sT = Math.sqrt(T);
+  const vs = s * sT; // sigma * sqrt(T)
   const d1 = (Math.log(S / K) + (r - q + 0.5 * s * s) * T) / vs;
   const d2 = d1 - vs;
-  const eq = Math.exp(-q * T),
-    er = Math.exp(-r * T);
-  const Nd1 = ncdf(d1),
-    Nd2 = ncdf(d2),
-    Nm1 = ncdf(-d1),
-    Nm2 = ncdf(-d2);
-  const nd1 = npdf(d1),
-    nd2 = npdf(d2);
+  const eq = Math.exp(-q * T); // dividend discount
+  const er = Math.exp(-r * T); // rate discount
+  const Nd1 = ncdf(d1);
+  const Nd2 = ncdf(d2);
+  const Nm1 = ncdf(-d1);
+  const Nm2 = ncdf(-d2);
+  const nd1 = npdf(d1);
+  const nd2 = npdf(d2);
 
+  // same for calls and puts
   const gamma = (eq * nd1) / (S * vs);
   const vega = S * eq * nd1 * sT;
   const vanna = (-eq * nd1 * d2) / s;
@@ -57,10 +62,11 @@ function bsm(p) {
   const color = ((eq * nd1) / (2 * S * T * vs)) * (2 * q * T + 1 + ((2 * (r - q) * T - d2 * vs) / vs) * d1);
   const ultima = (-vega / (s * s)) * (d1 * d2 * (1 - d1 * d2) + d1 * d1 + d2 * d2);
   const dualGamma = (er * nd2) / (K * vs);
+  // shared terms of theta and charm
   const thetaCommon = (-S * eq * nd1 * s) / (2 * sT);
   const charmCommon = (eq * nd1 * (2 * (r - q) * T - d2 * vs)) / (2 * T * vs);
 
-  const c = {
+  const call = {
     price: S * eq * Nd1 - K * er * Nd2,
     delta: eq * Nd1,
     gamma,
@@ -79,7 +85,7 @@ function bsm(p) {
     dualDelta: -er * Nd2,
     dualGamma,
   };
-  const pu = {
+  const put = {
     price: K * er * Nm2 - S * eq * Nm1,
     delta: -eq * Nm1,
     gamma,
@@ -98,5 +104,7 @@ function bsm(p) {
     dualDelta: er * Nm2,
     dualGamma,
   };
-  return { c, p: pu, d1, d2 };
+  return { c: call, p: put, d1, d2 };
 }
+
+if (typeof module !== 'undefined') module.exports = { bsm, ncdf, npdf };
