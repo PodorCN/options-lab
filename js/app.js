@@ -1,956 +1,1146 @@
-(function boot() {
-  if (window.Plotly) return start();
-  const s = document.createElement('script');
-  s.src = 'https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js';
-  s.onload = start;
-  s.onerror = () => {
-    document.getElementById('curve').innerHTML =
-      '<div class="fallback">The chart library could not load. The table below still updates.</div>';
-    startNoPlot();
-  };
-  document.head.appendChild(s);
-})();
+// Options Lab UI.
+// Needs bsm.js (bsm) and meta.js (PARAMS, PKEYS, OVERLAYS, GREEKS, GREEK, PRESETS).
+// Plotly is optional: without it only the table and the formula card update.
 
-let startNoPlot = () => {};
-function start() {
-  init(true);
+const STORAGE_KEY = 'options-lab';
+const LEGACY_STORAGE_KEY = 'bsgl'; // key used before the rename; read when the new one is empty
+const PLOTLY_FALLBACK_URL = 'https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js';
+const MAX_LEGS = 8;
+const TYPES = ['c', 'p', 'b', 's'];
+const TABS = ['curve', 'surface', 'heat', 'grid'];
+const TYPE_NAME = { c: 'Call', p: 'Put', s: 'Position' };
+
+/** Shown under the Position buttons. */
+const MODE_HINTS = {
+  c: 'One European call option.',
+  p: 'One European put option.',
+  b: 'A call and a put with the same inputs, drawn together to compare. Surface 3D and Heatmap show the call.',
+  s: 'Several options, and optionally stock, held together. The chart and table show the whole position.',
+};
+
+/** Shown under the view tabs. */
+const VIEW_DESCS = {
+  curve: 'How one Greek changes as the X-axis input moves. Every other input stays at its slider value.',
+  surface: 'One Greek over two inputs at once, the X-axis and the Y-axis. Drag to rotate, scroll to zoom.',
+  heat: 'The same surface seen from above: color shows the value of the Greek.',
+  grid: 'Every Greek against the X-axis input. Click a panel to open it in the Curve view.',
+};
+
+const $ = (id) => document.getElementById(id);
+const greekSel = $('greekSel');
+const xSel = $('xSel');
+const ySel = $('ySel');
+const ovSel = $('ovSel');
+const presetSel = $('presetSel');
+
+let hasPlot = false;
+let frozenY = null; // y-range kept while "Freeze y-axis" is on
+const sliders = {}; // param key -> { row, input, output, name }
+const miniPanels = {}; // greek key -> panel element in the All Greeks view
+
+/* ===================== Small helpers ===================== */
+
+function sliderToValue(k, pos) {
+  const P = PARAMS[k];
+  return P.toValue ? P.toValue(pos) : pos;
 }
-startNoPlot = () => init(false);
+function valueToSlider(k, v) {
+  const P = PARAMS[k];
+  return P.toSlider ? P.toSlider(v) : v;
+}
+function axisLabel(k) {
+  const P = PARAMS[k];
+  return `${P.name} ${P.sym}${P.unit ? ` (${P.unit})` : ''}`;
+}
+/** Plotly hover placeholder for input k on the given axis ('x', 'y'). */
+function hoverValue(k, axis) {
+  return `%{${axis}${PARAMS[k].pct ? ':.2%' : ':.4g'}}`;
+}
+function scaleOf(g) {
+  return state.units ? GREEK[g].scale : 1;
+}
+function unitOf(g) {
+  return state.units ? GREEK[g].unit : GREEK[g].rawUnit;
+}
+function linspace(a, b, n) {
+  return Array.from({ length: n }, (_, i) => a + ((b - a) * i) / (n - 1));
+}
+/** Five significant digits, like the chart hovers. */
+function fmtNum(v) {
+  if (!Number.isFinite(v)) return '—';
+  const a = Math.abs(v);
+  if (a < 1e-12) return '0';
+  return a >= 1e-4 && a < 1e6 ? v.toPrecision(5) : v.toExponential(4);
+}
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+function cssList(name) {
+  return cssVar(name)
+    .split(',')
+    .map((s) => s.trim());
+}
 
-function init(hasPlot) {
-  // ---------------- state ----------------
-  const state = {
-    type: 'c',
-    greek: 'delta',
-    x: 'S',
-    y: 'T',
-    ov: 'none',
-    tab: 'curve',
-    units: true,
-    freeze: false,
-    p: { S: 100, K: 100, T: 182 / 365, sig: 0.2, r: 0.04, q: 0 },
-  };
-  state.legs = null;
-  state.preset = 'straddle';
-  state.showLegs = true;
-  const DEF = JSON.parse(JSON.stringify(state.p));
+/* ===================== State ===================== */
+
+const DEFAULT_INPUTS = Object.fromEntries(PKEYS.map((k) => [k, sliderToValue(k, PARAMS[k].init)]));
+
+const state = {
+  type: 'c', // 'c' call, 'p' put, 'b' call & put, 's' strategy
+  greek: 'delta',
+  x: 'S',
+  y: 'T', // second input for Surface 3D and Heatmap
+  overlay: 'none',
+  tab: 'curve',
+  units: true, // trader units
+  freeze: false,
+  p: { ...DEFAULT_INPUTS },
+  legs: [],
+  preset: 'straddle',
+  showLegs: true,
+};
+
+function loadState() {
+  let saved = null;
   try {
-    const saved = JSON.parse(localStorage.getItem('bsgl') || 'null');
-    if (saved) Object.assign(state, saved, { p: Object.assign({}, state.p, saved.p) });
-  } catch (e) {}
-  function save() {
-    try {
-      localStorage.setItem(
-        'bsgl',
-        JSON.stringify({
-          type: state.type,
-          greek: state.greek,
-          x: state.x,
-          y: state.y,
-          ov: state.ov,
-          tab: state.tab,
-          units: state.units,
-          p: state.p,
-          legs: state.legs,
-          preset: state.preset,
-          showLegs: state.showLegs,
-        }),
-      );
-    } catch (e) {}
-  }
-
-  // ---------------- strategy (multi-leg) ----------------
-  function buildPreset(key) {
-    const S = state.p.S,
-      D = Math.max(2, Math.round(state.p.T * 365));
-    return PRESETS[key]
-      .f(S, D)
-      .map(([type, qty, K, days]) => ({
-        type,
-        qty,
-        K: K ? Math.round(K) : Math.round(S),
-        days: days ? Math.round(days) : D,
-      }));
-  }
-  if (!state.legs || !state.legs.length)
-    state.legs = buildPreset(
-      state.preset in PRESETS && state.preset !== 'custom' ? state.preset : 'straddle',
+    saved = JSON.parse(
+      localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY) || 'null',
     );
-  function optLegs() {
-    return state.legs.filter((l) => l.type !== 's');
+  } catch {
+    return;
   }
-  function frontDays() {
-    const o = optLegs();
-    return o.length ? Math.min(...o.map((l) => l.days)) : Math.round(state.p.T * 365);
+  if (!saved || typeof saved !== 'object') return;
+  if ('ov' in saved && !('overlay' in saved)) saved.overlay = saved.ov; // legacy field name
+  for (const k of ['type', 'greek', 'x', 'y', 'overlay', 'tab', 'units', 'preset', 'showLegs']) {
+    if (k in saved) state[k] = saved[k];
   }
-  function legRaw(leg, g, p) {
-    if (leg.type === 's') return leg.qty * (g === 'price' ? p.S : g === 'delta' ? 1 : 0);
-    const T = p.T + (leg.days - frontDays()) / 365;
-    return leg.qty * bsm(Object.assign({}, p, { K: leg.K, T }))[leg.type][g];
-  }
-  function legLabel(l) {
-    const q = (l.qty > 0 ? '+' : '−') + Math.abs(l.qty);
-    return l.type === 's' ? `${q} Stock` : `${q} ${l.type === 'c' ? 'Call' : 'Put'} ${l.K} · ${l.days}d`;
-  }
+  for (const k of PKEYS) if (Number.isFinite(saved.p?.[k])) state.p[k] = saved.p[k];
+  if (Array.isArray(saved.legs)) state.legs = saved.legs.slice(0, MAX_LEGS);
 
-  // ---------------- controls ----------------
-  const $ = (id) => document.getElementById(id);
-  const greekSel = $('greekSel'),
-    xSel = $('xSel'),
-    ySel = $('ySel'),
-    ovSel = $('ovSel');
-  G.forEach((g) => greekSel.add(new Option(`${g.n}  (${g.d})`, g.k)));
-  PKEYS.forEach((k) => {
-    xSel.add(new Option(`${PARAMS[k].name} ${PARAMS[k].sym}`, k));
-    ySel.add(new Option(`${PARAMS[k].name} ${PARAMS[k].sym}`, k));
+  // drop anything a newer or older version may have left behind
+  if (!TYPES.includes(state.type)) state.type = 'c';
+  if (!TABS.includes(state.tab)) state.tab = 'curve';
+  if (!GREEK[state.greek]) state.greek = 'delta';
+  if (!PARAMS[state.x]) state.x = 'S';
+  if (!PARAMS[state.y]) state.y = 'T';
+  if (!PARAMS[state.overlay]) state.overlay = 'none';
+  if (!PRESETS[state.preset]) state.preset = 'custom';
+}
+
+function saveState() {
+  const { type, greek, x, y, overlay, tab, units, p, legs, preset, showLegs } = state;
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ type, greek, x, y, overlay, tab, units, p, legs, preset, showLegs }),
+    );
+  } catch {
+    // storage full or disabled: nothing to do
+  }
+}
+
+/** Keep the axes valid: no repeated input, and no strike axis in a strategy (each leg has its own). */
+function normalizeAxes() {
+  if (state.type === 's') {
+    if (state.x === 'K') state.x = 'S';
+    if (state.y === 'K') state.y = 'T';
+    if (state.overlay === 'K') state.overlay = 'none';
+  }
+  if (state.y === state.x) state.y = state.x === 'T' ? 'S' : 'T';
+  if (state.overlay === state.x) state.overlay = 'none';
+}
+
+/* ===================== Strategy legs ===================== */
+
+function buildPreset(key) {
+  const S = state.p.S;
+  const D = Math.max(2, Math.round(state.p.T * 365));
+  return PRESETS[key].legs(S, D).map((l) => ({
+    type: l.type,
+    qty: l.qty,
+    K: Math.round(l.K ?? S),
+    days: Math.round(l.days ?? D),
+  }));
+}
+function defaultPresetKey() {
+  return PRESETS[state.preset]?.legs ? state.preset : 'straddle';
+}
+function optionLegs() {
+  return state.legs.filter((l) => l.type !== 's');
+}
+function frontDays() {
+  const o = optionLegs();
+  return o.length ? Math.min(...o.map((l) => l.days)) : Math.round(state.p.T * 365);
+}
+function sameExpiry() {
+  const o = optionLegs();
+  return o.every((l) => l.days === o[0].days);
+}
+/** Raw (unscaled) Greek g of one leg, quantity included. p.T is the earliest leg's time to expiry. */
+function legRaw(leg, g, p) {
+  if (leg.type === 's') return leg.qty * (g === 'price' ? p.S : g === 'delta' ? 1 : 0);
+  const T = p.T + (leg.days - frontDays()) / 365;
+  return leg.qty * bsm({ ...p, K: leg.K, T })[leg.type][g];
+}
+function legLabel(l) {
+  const q = (l.qty > 0 ? '+' : '−') + Math.abs(l.qty);
+  if (l.type === 's') return `${q} Stock`;
+  return `${q} ${l.type === 'c' ? 'Call' : 'Put'} ${l.K} · ${l.days}d`;
+}
+/** After the T slider moves, shift every option leg so the earliest one matches it; gaps stay the same. */
+function syncLegDaysToT() {
+  if (state.type !== 's' || !optionLegs().length) return;
+  const shift = Math.max(1, Math.round(state.p.T * 365)) - frontDays();
+  if (!shift) return;
+  state.legs.forEach((l, i) => {
+    if (l.type === 's') return;
+    l.days += shift;
+    const input = document.querySelector(`#legBody tr[data-i="${i}"] [data-f="days"]`);
+    if (input) input.value = l.days;
   });
-  Object.entries(OVERLAY).forEach(([k, o]) => ovSel.add(new Option(o.n, k)));
+}
 
-  const slWrap = $('sliders');
-  const outs = {},
-    ins = {},
-    rows = {};
+/** Greek g for t = 'c', 'p' or 's' (the whole strategy), in the current units. */
+function greekValue(g, p, t) {
+  const raw = t === 's' ? state.legs.reduce((sum, l) => sum + legRaw(l, g, p), 0) : bsm(p)[t][g];
+  return raw * scaleOf(g);
+}
+
+/* ===================== Building the controls ===================== */
+
+function buildControls() {
+  GREEKS.forEach((g) => greekSel.add(new Option(`${g.name}  (${g.deriv})`, g.key)));
+  PKEYS.forEach((k) => {
+    const label = `${PARAMS[k].name} ${PARAMS[k].sym}`;
+    xSel.add(new Option(label, k));
+    ySel.add(new Option(label, k));
+  });
+  ovSel.add(new Option('Nothing', 'none'));
+  PKEYS.forEach((k) => ovSel.add(new Option(`${PARAMS[k].name} ${PARAMS[k].sym}`, k)));
+  Object.entries(PRESETS).forEach(([k, v]) => presetSel.add(new Option(v.name, k)));
+
   PKEYS.forEach((k) => {
     const P = PARAMS[k];
-    const d = document.createElement('div');
-    d.className = 'sl';
-    d.innerHTML = `<label class="nm" for="sl-${k}">${P.sym}<small>${P.name}</small></label><output id="o-${k}" for="sl-${k}"></output>
-    <input type="range" id="sl-${k}" min="${P.min}" max="${P.max}" step="${P.step}">`;
-    slWrap.appendChild(d);
-    rows[k] = d;
-    ins[k] = d.querySelector('input');
-    outs[k] = d.querySelector('output');
-    ins[k].addEventListener('input', () => {
-      const raw = +ins[k].value;
-      state.p[k] = P.sliderToVal ? P.sliderToVal(raw) : raw;
-      outs[k].textContent = P.fmt(state.p[k]);
+    const row = document.createElement('div');
+    row.className = 'sl';
+    row.innerHTML = `<label class="nm" for="sl-${k}">${P.sym}<small>${P.name}</small></label>
+      <output id="o-${k}" for="sl-${k}"></output>
+      <input type="range" id="sl-${k}" min="${P.min}" max="${P.max}" step="${P.step}">`;
+    $('sliders').appendChild(row);
+    sliders[k] = {
+      row,
+      input: row.querySelector('input'),
+      output: row.querySelector('output'),
+      name: row.querySelector('small'),
+    };
+  });
+
+  GREEKS.forEach((g) => {
+    const panel = document.createElement('div');
+    panel.className = 'mini';
+    panel.tabIndex = 0;
+    panel.setAttribute('role', 'button');
+    panel.innerHTML = `<div class="t">${g.name}<span></span></div><div class="p" id="mini-${g.key}"></div>`;
+    $('grid').appendChild(panel);
+    miniPanels[g.key] = panel;
+  });
+}
+
+function buildLegRows() {
+  const colors = cssList('--cat');
+  const typeOptions = (sel) =>
+    [
+      ['c', 'Call'],
+      ['p', 'Put'],
+      ['s', 'Stock'],
+    ]
+      .map(([v, n]) => `<option value="${v}"${v === sel ? ' selected' : ''}>${n}</option>`)
+      .join('');
+  $('legBody').innerHTML = state.legs
+    .map((l, i) => {
+      const n = i + 1;
+      const noOption = l.type === 's' ? 'disabled' : '';
+      return `<tr data-i="${i}">
+        <td><span class="sw" style="background:${colors[i % colors.length]}"></span>${n}</td>
+        <td><select data-f="type" aria-label="Leg ${n} type">${typeOptions(l.type)}</select></td>
+        <td><input data-f="qty" type="number" step="1" value="${l.qty}" aria-label="Leg ${n} quantity"></td>
+        <td><input data-f="K" type="number" step="1" min="1" value="${l.K}" ${noOption} aria-label="Leg ${n} strike"></td>
+        <td><input data-f="days" type="number" step="1" min="1" value="${l.days}" ${noOption} aria-label="Leg ${n} expiry in days"></td>
+        <td class="n" id="lp-${i}"></td>
+        <td class="n" id="lv-${i}"></td>
+        <td><button class="xbtn" data-del="${i}" type="button" aria-label="Remove leg ${n}">×</button></td>
+      </tr>`;
+    })
+    .join('');
+}
+
+/** Put every control in line with `state` and show only the controls that apply to the current view. */
+function syncControls() {
+  const strat = state.type === 's';
+  const twoInputs = state.tab === 'surface' || state.tab === 'heat';
+
+  PKEYS.forEach((k) => {
+    sliders[k].input.value = valueToSlider(k, state.p[k]);
+    sliders[k].output.textContent = PARAMS[k].fmt(state.p[k]);
+  });
+  sliders.K.row.hidden = strat;
+  sliders.T.name.textContent = strat ? 'Earliest leg expiry' : PARAMS.T.name;
+
+  for (const sel of [xSel, ySel, ovSel]) {
+    for (const o of sel.options)
+      o.disabled = (strat && o.value === 'K') || (sel === ovSel && o.value === state.x);
+  }
+  greekSel.value = state.greek;
+  xSel.value = state.x;
+  ySel.value = state.y;
+  ovSel.value = state.overlay;
+
+  document
+    .querySelectorAll('#typeSeg button')
+    .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === state.type)));
+  document
+    .querySelectorAll('.tabs button')
+    .forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === state.tab)));
+
+  $('curve').hidden = state.tab !== 'curve';
+  $('surface').hidden = !twoInputs;
+  $('grid').hidden = state.tab !== 'grid';
+  $('greekGrp').hidden = state.tab === 'grid';
+  $('ySelGrp').hidden = !twoInputs;
+  $('ovGrp').hidden = state.tab !== 'curve';
+  $('freezeRow').hidden = state.tab !== 'curve';
+  $('unitsChk').checked = state.units;
+  $('freezeChk').checked = state.freeze;
+
+  $('modeHint').textContent = MODE_HINTS[state.type];
+  $('goLegs').hidden = !strat;
+  $('viewDesc').textContent = VIEW_DESCS[state.tab];
+
+  $('legsCard').hidden = !strat;
+  $('bottom').classList.toggle('stack', strat); // the per-leg table needs the full width
+  presetSel.value = state.preset;
+  $('presetDesc').textContent = PRESETS[state.preset].desc;
+  $('showLegsChk').checked = state.showLegs;
+  $('addLeg').disabled = state.legs.length >= MAX_LEGS;
+}
+
+/** Call after changing `state` from a control. */
+function update({ resetY = false } = {}) {
+  normalizeAxes();
+  if (resetY) frozenY = null;
+  syncControls();
+  schedule();
+}
+
+/** Strategy shortcut: position value against spot, with the payoff at expiry. */
+function showPayoff() {
+  Object.assign(state, { greek: 'price', x: 'S', tab: 'curve', overlay: 'none' });
+  update({ resetY: true });
+}
+
+/* ===================== Events ===================== */
+
+function onLegsEdited(rebuild) {
+  state.preset = 'custom';
+  if (optionLegs().length) state.p.T = frontDays() / 365;
+  if (rebuild) buildLegRows();
+  update({ resetY: true });
+}
+
+function bindEvents() {
+  PKEYS.forEach((k) => {
+    const { input, output } = sliders[k];
+    input.addEventListener('input', () => {
+      state.p[k] = sliderToValue(k, +input.value);
+      output.textContent = PARAMS[k].fmt(state.p[k]);
+      if (k === 'T') syncLegDaysToT();
       schedule();
     });
   });
-  function syncControls() {
-    PKEYS.forEach((k) => {
-      const P = PARAMS[k];
-      ins[k].value = P.valToSlider ? P.valToSlider(state.p[k]) : state.p[k];
-      outs[k].textContent = P.fmt(state.p[k]);
-    });
-    greekSel.value = state.greek;
-    xSel.value = state.x;
-    ySel.value = state.y;
-    ovSel.value = state.ov;
-    document
-      .querySelectorAll('#typeSeg button')
-      .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === state.type)));
-    document
-      .querySelectorAll('.tabs button')
-      .forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === state.tab)));
-    $('unitsChk').checked = state.units;
-    $('freezeChk').checked = state.freeze;
-    $('curve').hidden = state.tab !== 'curve';
-    $('surface').hidden = !(state.tab === 'surface' || state.tab === 'heat');
-    $('grid').hidden = state.tab !== 'grid';
-    $('ySelGrp').hidden = !(state.tab === 'surface' || state.tab === 'heat');
-    $('ovGrp').hidden = state.tab === 'surface' || state.tab === 'heat';
-    const strat = state.type === 's';
-    $('legsCard').hidden = !strat;
-    rows.K.hidden = strat;
-    rows.T.querySelector('small').textContent = strat ? 'Front leg expiry' : 'Time to expiry';
-    [xSel, ySel, ovSel].forEach((sel) =>
-      [...sel.options].forEach((o) => {
-        if (o.value === 'K') o.disabled = strat;
-      }),
-    );
-    if (strat) {
-      if (state.x === 'K') {
-        state.x = 'S';
-        xSel.value = 'S';
-      }
-      if (state.y === 'K' || state.y === state.x) {
-        state.y = state.x === 'T' ? 'S' : 'T';
-        ySel.value = state.y;
-      }
-      if (state.ov === 'K') {
-        state.ov = 'none';
-        ovSel.value = 'none';
-      }
-    }
-    $('presetSel').value = state.preset;
-    $('showLegsChk').checked = state.showLegs;
-  }
+
   document.querySelectorAll('#typeSeg button').forEach((b) =>
     b.addEventListener('click', () => {
-      const wasStrat = state.type === 's';
+      const wasStrategy = state.type === 's';
       state.type = b.dataset.v;
-      if (state.type === 's' && !wasStrat) state.p.T = frontDays() / 365;
-      syncControls();
-      frozenY = null;
-      schedule();
+      if (state.type === 's' && !wasStrategy) {
+        if (!state.legs.length) state.legs = buildPreset(defaultPresetKey());
+        state.p.T = frontDays() / 365;
+        buildLegRows();
+        showPayoff(); // the most useful first view of a strategy
+        return;
+      }
+      update({ resetY: true });
     }),
   );
 
-  // leg editor
-  const presetSel = $('presetSel');
-  Object.entries(PRESETS).forEach(([k, v]) => presetSel.add(new Option(v.n, k)));
-  function catColors() {
-    return css('--cat')
-      .split(',')
-      .map((x) => x.trim());
-  }
-  function buildLegRows() {
-    const cols = catColors();
-    $('legBody').innerHTML = state.legs
-      .map(
-        (l, i) => `<tr data-i="${i}">
-    <td><span class="sw" style="background:${cols[i % cols.length]}"></span>${i + 1}</td>
-    <td><select data-f="type" aria-label="Leg ${i + 1} type"><option value="c"${l.type === 'c' ? ' selected' : ''}>Call</option><option value="p"${l.type === 'p' ? ' selected' : ''}>Put</option><option value="s"${l.type === 's' ? ' selected' : ''}>Stock</option></select></td>
-    <td><input data-f="qty" type="number" step="1" value="${l.qty}" aria-label="Leg ${i + 1} quantity"></td>
-    <td><input data-f="K" type="number" step="1" min="1" value="${l.K}" ${l.type === 's' ? 'disabled' : ''} aria-label="Leg ${i + 1} strike"></td>
-    <td><input data-f="days" type="number" step="1" min="1" value="${l.days}" ${l.type === 's' ? 'disabled' : ''} aria-label="Leg ${i + 1} expiry in days"></td>
-    <td class="n" id="lp-${i}"></td><td class="n" id="lv-${i}"></td>
-    <td><button class="xbtn" data-del="${i}" type="button" aria-label="Remove leg ${i + 1}">×</button></td></tr>`,
-      )
-      .join('');
-  }
-  function legsChanged(structural) {
-    state.preset = 'custom';
-    const o = optLegs();
-    if (o.length) state.p.T = frontDays() / 365;
-    if (structural) buildLegRows();
-    syncControls();
-    frozenY = null;
-    schedule();
-  }
+  document.querySelectorAll('.tabs button').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.tab = b.dataset.tab;
+      update();
+    }),
+  );
+
+  greekSel.addEventListener('change', () => {
+    state.greek = greekSel.value;
+    update({ resetY: true });
+  });
+  xSel.addEventListener('change', () => {
+    state.x = xSel.value;
+    update({ resetY: true });
+  });
+  ySel.addEventListener('change', () => {
+    state.y = ySel.value;
+    if (state.y === state.x) state.x = state.y === 'S' ? 'T' : 'S'; // swap rather than undo the pick
+    update();
+  });
+  ovSel.addEventListener('change', () => {
+    state.overlay = ovSel.value;
+    update({ resetY: true });
+  });
+  $('unitsChk').addEventListener('change', (e) => {
+    state.units = e.target.checked;
+    update({ resetY: true });
+  });
+  $('freezeChk').addEventListener('change', (e) => {
+    state.freeze = e.target.checked;
+    update({ resetY: true });
+  });
+
+  $('playBtn').addEventListener('click', () => (playTimer ? stopPlay() : startPlay()));
+  $('resetBtn').addEventListener('click', () => {
+    stopPlay();
+    state.p = { ...DEFAULT_INPUTS };
+    if (state.type === 's') {
+      state.preset = defaultPresetKey();
+      state.legs = buildPreset(state.preset);
+      state.p.T = frontDays() / 365;
+      buildLegRows();
+    }
+    update({ resetY: true });
+  });
+
+  // strategy card
+  $('goLegs').addEventListener('click', () => $('legsCard').scrollIntoView({ behavior: 'smooth' }));
+  $('payoffBtn').addEventListener('click', showPayoff);
+  presetSel.addEventListener('change', () => {
+    state.preset = presetSel.value;
+    if (state.preset !== 'custom') {
+      state.legs = buildPreset(state.preset);
+      state.p.T = frontDays() / 365;
+      buildLegRows();
+    }
+    update({ resetY: true });
+  });
+  $('addLeg').addEventListener('click', () => {
+    if (state.legs.length >= MAX_LEGS) return;
+    state.legs.push({ type: 'c', qty: 1, K: Math.round(state.p.S), days: frontDays() });
+    onLegsEdited(true);
+  });
   $('legBody').addEventListener('input', (e) => {
-    const tr = e.target.closest('tr'),
-      f = e.target.dataset.f;
-    if (!tr || !f) return;
+    const tr = e.target.closest('tr');
+    const field = e.target.dataset.f;
+    if (!tr || !field) return;
     const l = state.legs[+tr.dataset.i];
-    if (f === 'type') {
+    if (field === 'type') {
       l.type = e.target.value;
-      if (!l.K) l.K = Math.round(state.p.S);
-      if (!l.days) l.days = frontDays();
-      return legsChanged(true);
+      l.K ||= Math.round(state.p.S);
+      l.days ||= frontDays();
+      return onLegsEdited(true);
     }
     const v = +e.target.value;
-    if (!isFinite(v) || e.target.value === '') return;
-    if (f === 'qty') l.qty = v;
-    if (f === 'K' && v > 0) l.K = v;
-    if (f === 'days' && v >= 1) l.days = Math.round(v);
-    legsChanged(false);
+    if (e.target.value === '' || !Number.isFinite(v)) return;
+    if (field === 'qty') l.qty = v;
+    if (field === 'K' && v > 0) l.K = v;
+    if (field === 'days' && v >= 1) l.days = Math.round(v);
+    onLegsEdited(false);
   });
   $('legBody').addEventListener('click', (e) => {
     const b = e.target.closest('[data-del]');
     if (!b) return;
     state.legs.splice(+b.dataset.del, 1);
     if (!state.legs.length)
-      state.legs.push({ type: 'c', qty: 1, K: Math.round(state.p.S), days: Math.round(state.p.T * 365) });
-    legsChanged(true);
-  });
-  $('addLeg').addEventListener('click', () => {
-    if (state.legs.length >= 8) return;
-    state.legs.push({ type: 'c', qty: 1, K: Math.round(state.p.S), days: frontDays() });
-    legsChanged(true);
-  });
-  presetSel.addEventListener('change', () => {
-    if (presetSel.value === 'custom') return;
-    state.legs = buildPreset(presetSel.value);
-    const pr = presetSel.value;
-    legsChanged(true);
-    state.preset = pr;
-    presetSel.value = pr;
-    save();
+      state.legs.push({ type: 'c', qty: 1, K: Math.round(state.p.S), days: frontDays() });
+    onLegsEdited(true);
   });
   $('showLegsChk').addEventListener('change', (e) => {
     state.showLegs = e.target.checked;
     schedule();
   });
-  document.querySelectorAll('.tabs button').forEach((b) =>
-    b.addEventListener('click', () => {
-      state.tab = b.dataset.tab;
-      syncControls();
-      schedule();
-    }),
-  );
-  greekSel.addEventListener('change', () => {
-    state.greek = greekSel.value;
-    frozenY = null;
-    schedule();
-  });
-  xSel.addEventListener('change', () => {
-    state.x = xSel.value;
-    if (state.x === state.y) {
-      state.y = state.x === 'T' ? 'S' : 'T';
-      ySel.value = state.y;
-    }
-    frozenY = null;
-    schedule();
-  });
-  ySel.addEventListener('change', () => {
-    state.y = ySel.value;
-    if (state.x === state.y) {
-      state.x = state.y === 'S' ? 'T' : 'S';
-      xSel.value = state.x;
-    }
-    schedule();
-  });
-  ovSel.addEventListener('change', () => {
-    state.ov = ovSel.value;
-    frozenY = null;
-    schedule();
-  });
-  $('unitsChk').addEventListener('change', (e) => {
-    state.units = e.target.checked;
-    frozenY = null;
-    schedule();
-  });
-  $('freezeChk').addEventListener('change', (e) => {
-    state.freeze = e.target.checked;
-    frozenY = null;
-    schedule();
-  });
-  $('resetBtn').addEventListener('click', () => {
-    stopPlay();
-    state.p = JSON.parse(JSON.stringify(DEF));
-    if (state.type === 's') {
-      state.legs = buildPreset(state.preset !== 'custom' ? state.preset : 'straddle');
-      state.p.T = frontDays() / 365;
-      buildLegRows();
-    }
-    frozenY = null;
-    syncControls();
-    schedule();
-  });
 
-  // play: time decay from current T down to 1 day
-  let playTimer = null;
-  function stopPlay() {
-    if (playTimer) {
-      cancelAnimationFrame(playTimer);
-      playTimer = null;
-    }
-    $('playBtn').textContent = '▶ Play time decay';
-  }
-  $('playBtn').addEventListener('click', () => {
-    if (playTimer) return stopPlay();
-    if (state.p.T <= 2 / 365) state.p.T = 365 / 365;
-    $('playBtn').textContent = '■ Stop';
-    let last = performance.now();
-    const step = (now) => {
-      const dt = (now - last) / 1000;
-      last = now;
-      const days = state.p.T * 365;
-      const nd = Math.max(1, days - Math.max(1, days * 0.6) * dt); // faster when far, slower near expiry
-      state.p.T = nd / 365;
-      ins.T.value = Math.round(nd);
-      outs.T.textContent = PARAMS.T.fmt(state.p.T);
-      render();
-      if (nd <= 1) return stopPlay();
-      playTimer = requestAnimationFrame(step);
-    };
-    playTimer = requestAnimationFrame(step);
-  });
-
-  // ---------------- math helpers ----------------
-  function val(g, p, t) {
-    const sc = state.units ? GBY[g].sc : 1;
-    if (t === 's') return state.legs.reduce((a, l) => a + legRaw(l, g, p), 0) * sc;
-    return bsm(p)[t][g] * sc;
-  }
-  function range(k) {
-    const p = state.p;
-    switch (k) {
-      case 'S': {
-        let Kr = p.K;
-        if (state.type === 's') {
-          const ks = optLegs().map((l) => l.K);
-          if (ks.length) {
-            const lo = Math.min(...ks),
-              hi = Math.max(...ks);
-            return [Math.min(0.6 * lo, 0.8 * p.S), Math.max(1.4 * hi, 1.2 * p.S)];
-          }
-        }
-        return [Math.min(0.4 * Kr, 0.8 * p.S), Math.max(1.6 * Kr, 1.2 * p.S)];
-      }
-      case 'K':
-        return [Math.min(0.4 * p.S, 0.8 * p.K), Math.max(1.6 * p.S, 1.2 * p.K)];
-      case 'T':
-        return [1 / 365, Math.max(2, 1.25 * p.T)];
-      case 'sig':
-        return [0.02, Math.max(1, 1.25 * p.sig)];
-      case 'r':
-        return [Math.min(-0.02, p.r - 0.02), Math.max(0.12, p.r + 0.02)];
-      case 'q':
-        return [0, Math.max(0.1, p.q + 0.02)];
-    }
-  }
-  function linspace(a, b, n) {
-    const o = [];
-    for (let i = 0; i < n; i++) o.push(a + ((b - a) * i) / (n - 1));
-    return o;
-  }
-  function fmtNum(v) {
-    if (!isFinite(v)) return '—';
-    const a = Math.abs(v);
-    if (a === 0) return '0';
-    if (a >= 1000) return v.toFixed(1);
-    if (a >= 1) return v.toFixed(4);
-    if (a >= 1e-4) return v.toFixed(5);
-    return v.toExponential(3);
-  }
-  function fmtParam(k, v) {
-    return PARAMS[k].fmt(v);
-  }
-  function unitOf(g) {
-    return state.units ? GBY[g].u : GBY[g].ru;
-  }
-
-  // ---------------- theme ----------------
-  function css(n) {
-    return getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-  }
-  function theme() {
-    return {
-      ink: css('--ink'),
-      ink2: css('--ink-2'),
-      muted: css('--muted'),
-      grid: css('--grid'),
-      line: css('--line'),
-      panel: css('--panel'),
-      call: css('--call'),
-      put: css('--put'),
-      mark: css('--mark'),
-      rampC: css('--ramp-c')
-        .split(',')
-        .map((s) => s.trim()),
-      rampP: css('--ramp-p')
-        .split(',')
-        .map((s) => s.trim()),
-      lo: css('--div-lo'),
-      mid: css('--div-mid'),
-      hi: css('--div-hi'),
-    };
-  }
-  function baseLayout(th, extra) {
-    return Object.assign(
-      {
-        paper_bgcolor: 'rgba(0,0,0,0)',
-        plot_bgcolor: 'rgba(0,0,0,0)',
-        font: { family: 'IBM Plex Sans, system-ui, sans-serif', color: th.ink2, size: 12 },
-        margin: { l: 64, r: 16, t: 10, b: 48 },
-        hoverlabel: {
-          bgcolor: th.panel,
-          bordercolor: th.line,
-          font: { color: th.ink, family: 'IBM Plex Mono, monospace', size: 12 },
-        },
-      },
-      extra,
-    );
-  }
-  function axis(th, title, pct) {
-    return {
-      title: { text: title, font: { size: 12, color: th.ink2 } },
-      gridcolor: th.grid,
-      zerolinecolor: th.line,
-      linecolor: th.line,
-      tickcolor: th.line,
-      tickfont: { color: th.muted, family: 'IBM Plex Mono, monospace', size: 11 },
-      tickformat: pct ? '.0%' : undefined,
-      automargin: true,
-    };
-  }
-  const CFG = {
-    displaylogo: false,
-    responsive: true,
-    modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'],
+  // clicking a table row or a grid panel opens that Greek as a curve
+  const openGreek = (key) => {
+    state.greek = key;
+    if (state.tab === 'grid') state.tab = 'curve';
+    update({ resetY: true });
   };
+  $('tbody').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr');
+    if (tr) openGreek(tr.dataset.k);
+  });
+  Object.entries(miniPanels).forEach(([key, panel]) => {
+    panel.addEventListener('click', () => openGreek(key));
+    panel.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openGreek(key);
+      }
+    });
+  });
 
-  // ---------------- curve ----------------
-  let frozenY = null;
-  function curveTraces(g, xk, n, th, small) {
-    const [a, b] = range(xk);
-    const xs = linspace(a, b, n);
-    const types = state.type === 'b' ? ['c', 'p'] : [state.type];
-    const traces = [];
-    const ov = small ? 'none' : state.ov;
-    const ovVals = ov !== 'none' && ov !== xk ? OVERLAY[ov].vals(state.p[ov]) : null;
-    types.forEach((t) => {
-      const base = t === 'p' ? th.put : th.call;
-      const ramp = t === 'p' ? th.rampP : th.rampC;
-      const tname = t === 'c' ? 'Call' : t === 'p' ? 'Put' : 'Position';
-      const sets = ovVals ? ovVals.map((v, i) => ({ v, i })) : [{ v: null, i: 2 }];
-      sets.forEach(({ v, i }) => {
-        const ys = xs.map((x) => {
-          const p = Object.assign({}, state.p, { [xk]: x });
-          if (v !== null) p[ov] = v;
-          return val(g, p, t);
-        });
-        const cur = v === null || i === 2;
-        const label =
-          v === null
-            ? tname
-            : `${types.length > 1 ? tname + ' · ' : ''}${PARAMS[ov].sym} = ${fmtParam(ov, v)}`;
-        traces.push({
-          x: xs,
-          y: ys,
-          type: 'scatter',
-          mode: 'lines',
-          name: label,
-          showlegend: !small && (types.length > 1 || !!ovVals || t === 's'),
-          line: { color: ovVals ? ramp[i] : base, width: small ? 1.6 : cur ? 2.6 : 1.6 },
-          hovertemplate: `${label}<br>${PARAMS[xk].sym} = %{x${PCT[xk] ? ':.2%' : ':.4g'}}<br>${GBY[g].n} = %{y:.5g}<extra></extra>`,
-        });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', schedule);
+}
+
+/* ===================== Time-decay animation ===================== */
+
+let playTimer = null;
+
+function stopPlay() {
+  if (playTimer) cancelAnimationFrame(playTimer);
+  playTimer = null;
+  $('playBtn').textContent = '▶ Play time decay';
+  saveState();
+}
+
+/** Run T down to 1 day: fast while far from expiry, slower near it. */
+function startPlay() {
+  if (state.p.T <= 2 / 365) state.p.T = 1; // at expiry already: restart from one year
+  $('playBtn').textContent = '■ Stop';
+  let last = performance.now();
+  const step = (now) => {
+    const dt = (now - last) / 1000;
+    last = now;
+    const days = state.p.T * 365;
+    const next = Math.max(1, days - Math.max(1, days * 0.6) * dt);
+    state.p.T = next / 365;
+    syncLegDaysToT();
+    sliders.T.input.value = Math.round(next);
+    sliders.T.output.textContent = PARAMS.T.fmt(state.p.T);
+    render();
+    if (next <= 1) return stopPlay();
+    playTimer = requestAnimationFrame(step);
+  };
+  playTimer = requestAnimationFrame(step);
+}
+
+/* ===================== Chart helpers ===================== */
+
+function theme() {
+  return {
+    ink: cssVar('--ink'),
+    ink2: cssVar('--ink-2'),
+    muted: cssVar('--muted'),
+    grid: cssVar('--grid'),
+    line: cssVar('--line'),
+    panel: cssVar('--panel'),
+    call: cssVar('--call'),
+    put: cssVar('--put'),
+    mark: cssVar('--mark'),
+    rampC: cssList('--ramp-c'),
+    rampP: cssList('--ramp-p'),
+    legs: cssList('--cat'),
+    lo: cssVar('--div-lo'),
+    mid: cssVar('--div-mid'),
+    hi: cssVar('--div-hi'),
+    sans: cssVar('--sans'),
+    mono: cssVar('--mono'),
+    math: cssVar('--math'),
+  };
+}
+
+const PLOT_CONFIG = {
+  displaylogo: false,
+  responsive: true,
+  modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'],
+};
+const MINI_CONFIG = { displayModeBar: false, responsive: true };
+
+function baseLayout(th, extra) {
+  return {
+    paper_bgcolor: 'rgba(0,0,0,0)',
+    plot_bgcolor: 'rgba(0,0,0,0)',
+    font: { family: th.sans, color: th.ink2, size: 12 },
+    margin: { l: 64, r: 16, t: 10, b: 48 },
+    hoverlabel: {
+      bgcolor: th.panel,
+      bordercolor: th.line,
+      font: { color: th.ink, family: th.mono, size: 12 },
+    },
+    ...extra,
+  };
+}
+function axis(th, title, pct) {
+  return {
+    title: { text: title, font: { size: 12, color: th.ink2 } },
+    gridcolor: th.grid,
+    zerolinecolor: th.line,
+    linecolor: th.line,
+    tickcolor: th.line,
+    tickfont: { color: th.muted, family: th.mono, size: 11 },
+    tickformat: pct ? '.0%' : undefined,
+    automargin: true,
+  };
+}
+function axis3d(th, title, pct) {
+  return {
+    title: { text: title, font: { size: 11, color: th.ink2 } },
+    gridcolor: th.grid,
+    zerolinecolor: th.line,
+    linecolor: th.line,
+    showbackground: false,
+    tickfont: { color: th.muted, family: th.mono, size: 10 },
+    tickformat: pct ? '.0%' : undefined,
+  };
+}
+function vline(th, x) {
+  return {
+    type: 'line',
+    xref: 'x',
+    yref: 'paper',
+    x0: x,
+    x1: x,
+    y0: 0,
+    y1: 1,
+    line: { color: th.muted, width: 1, dash: 'dot' },
+  };
+}
+function axisMarker(th, x, text) {
+  return {
+    x,
+    y: 0,
+    xref: 'x',
+    yref: 'paper',
+    text,
+    showarrow: false,
+    yanchor: 'bottom',
+    font: { color: th.muted, size: 11, family: th.math },
+  };
+}
+
+/** Plotted range for input k, around the current inputs (and the leg strikes in a strategy). */
+function range(k) {
+  const p = state.p;
+  switch (k) {
+    case 'S': {
+      const strikes = state.type === 's' ? optionLegs().map((l) => l.K) : [p.K];
+      if (state.type === 's' && strikes.length) {
+        return [
+          Math.min(0.6 * Math.min(...strikes), 0.8 * p.S),
+          Math.max(1.4 * Math.max(...strikes), 1.2 * p.S),
+        ];
+      }
+      return [Math.min(0.4 * p.K, 0.8 * p.S), Math.max(1.6 * p.K, 1.2 * p.S)];
+    }
+    case 'K':
+      return [Math.min(0.4 * p.S, 0.8 * p.K), Math.max(1.6 * p.S, 1.2 * p.K)];
+    case 'T':
+      return [1 / 365, Math.max(2, 1.25 * p.T)];
+    case 'sig':
+      return [0.02, Math.max(1, 1.25 * p.sig)];
+    case 'r':
+      return [Math.min(-0.02, p.r - 0.02), Math.max(0.12, p.r + 0.02)];
+    case 'q':
+      return [0, Math.max(0.1, p.q + 0.02)];
+  }
+}
+
+/** Words for chart titles, e.g. "Call delta", "Call & put delta", "Long straddle: position value". */
+function chartSubject(t, g) {
+  const greek = t === 's' && g === 'price' ? 'value' : GREEK[g].name.toLowerCase();
+  if (t === 's') return `${PRESETS[state.preset].name}: position ${greek}`;
+  return `${t === 'b' ? 'Call & put' : TYPE_NAME[t]} ${greek}`;
+}
+function setTitle(text, deriv) {
+  $('chartTitle').innerHTML = `${text}${deriv ? `<span class="d">${deriv}</span>` : ''}`;
+}
+
+/* ===================== Curve view ===================== */
+
+/** One line per option type (or per overlay value), plus a dot at the current inputs. */
+function curveTraces(g, xk, n, th, small) {
+  const xs = linspace(...range(xk), n);
+  const types = state.type === 'b' ? ['c', 'p'] : [state.type];
+  const ovKey = !small && state.overlay !== 'none' && state.overlay !== xk ? state.overlay : null;
+  const ovVals = ovKey ? OVERLAYS[ovKey](state.p[ovKey]) : [null];
+  const head = (name) =>
+    `${name}<br>${PARAMS[xk].sym} = ${hoverValue(xk, 'x')}<br>${GREEK[g].name} = %{y:.5g}`;
+  const traces = [];
+
+  for (const t of types) {
+    const color = t === 'p' ? th.put : th.call;
+    const ramp = t === 'p' ? th.rampP : th.rampC;
+    ovVals.forEach((v, i) => {
+      const ys = xs.map((x) => {
+        const p = { ...state.p, [xk]: x };
+        if (ovKey) p[ovKey] = v;
+        return greekValue(g, p, t);
       });
-      // current point
-      const cx = state.p[xk],
-        cy = val(g, state.p, t);
+      const name = ovKey
+        ? `${types.length > 1 ? `${TYPE_NAME[t]} · ` : ''}${PARAMS[ovKey].sym} = ${PARAMS[ovKey].fmt(v)}`
+        : TYPE_NAME[t];
+      const current = !ovKey || i === 2; // OVERLAYS put the current value in the middle
       traces.push({
-        x: [cx],
-        y: [cy],
+        x: xs,
+        y: ys,
         type: 'scatter',
-        mode: 'markers',
-        showlegend: false,
-        hoverinfo: small ? 'skip' : undefined,
-        marker: { size: small ? 7 : 10, color: base, line: { color: th.panel, width: 2 } },
-        hovertemplate: `Current ${tname}<br>${PARAMS[xk].sym} = %{x${PCT[xk] ? ':.2%' : ':.4g'}}<br>${GBY[g].n} = %{y:.5g}<extra></extra>`,
+        mode: 'lines',
+        name,
+        showlegend: !small && (types.length > 1 || !!ovKey || t === 's'),
+        line: { color: ovKey ? ramp[i] : color, width: small || !current ? 1.6 : 2.6 },
+        hovertemplate: `${head(name)}<extra></extra>`,
       });
     });
-    if (state.type === 's' && !small) {
-      const cols = catColors();
-      const fmtx = `%{x${PCT[xk] ? ':.2%' : ':.4g'}}`;
-      if (state.showLegs && state.legs.length > 1 && g !== 'price')
-        state.legs.forEach((l, i) => {
-          const ys = xs.map(
-            (x) => legRaw(l, g, Object.assign({}, state.p, { [xk]: x })) * (state.units ? GBY[g].sc : 1),
-          );
-          traces.push({
-            x: xs,
-            y: ys,
-            type: 'scatter',
-            mode: 'lines',
-            name: legLabel(l),
-            line: { color: cols[i % cols.length], width: 1.3, dash: 'dash' },
-            hovertemplate: `${legLabel(l)}<br>${PARAMS[xk].sym} = ${fmtx}<br>%{y:.5g}<extra></extra>`,
-          });
-        });
-      if (g === 'price' && xk === 'S') {
-        const ys = xs.map((x) => val('price', Object.assign({}, state.p, { S: x, T: 1e-6 }), 's'));
-        traces.push({
-          x: xs,
-          y: ys,
-          type: 'scatter',
-          mode: 'lines',
-          name: 'At front expiry',
-          line: { color: th.ink, width: 1.6, dash: 'dot' },
-          hovertemplate: `At front expiry<br>S = %{x:.4g}<br>Value = %{y:.5g}<extra></extra>`,
-        });
-        const entry = val('price', state.p, 's');
-        traces.push({
-          x: [xs[0], xs[xs.length - 1]],
-          y: [entry, entry],
-          type: 'scatter',
-          mode: 'lines',
-          name: 'Cost today (P&L = 0)',
-          line: { color: th.muted, width: 1 },
-          hoverinfo: 'skip',
-        });
-      }
-    }
-    return traces;
-  }
-  function renderCurve(th) {
-    const g = state.greek,
-      xk = state.x;
-    const traces = curveTraces(g, xk, 260, th, false);
-    const layout = baseLayout(th, {
-      xaxis: axis(th, AXLABEL[xk], PCT[xk]),
-      yaxis: Object.assign(axis(th, `${GBY[g].n} (${unitOf(g)})`), {}),
-      legend: {
-        orientation: 'h',
-        y: 1.02,
-        yanchor: 'bottom',
-        x: 0,
-        font: { color: th.ink2, size: 12 },
-        bgcolor: 'rgba(0,0,0,0)',
-      },
-      margin: {
-        l: 64,
-        r: 16,
-        t: state.type === 'b' || state.type === 's' || state.ov !== 'none' ? 44 : 10,
-        b: 48,
-      },
-      shapes: [
-        {
-          type: 'line',
-          xref: 'x',
-          yref: 'paper',
-          x0: state.p[xk],
-          x1: state.p[xk],
-          y0: 0,
-          y1: 1,
-          line: { color: th.muted, width: 1, dash: 'dot' },
-        },
-      ],
-      hovermode: 'closest',
+    traces.push({
+      x: [state.p[xk]],
+      y: [greekValue(g, state.p, t)],
+      type: 'scatter',
+      mode: 'markers',
+      showlegend: false,
+      hoverinfo: small ? 'skip' : undefined,
+      marker: { size: small ? 7 : 10, color, line: { color: th.panel, width: 2 } },
+      hovertemplate: `${head(`Current ${TYPE_NAME[t].toLowerCase()}`)}<extra></extra>`,
     });
-    // strike marker when x is S, spot marker when x is K
-    const ref = xk === 'S' ? state.p.K : xk === 'K' ? state.p.S : null;
-    if (state.type === 's') {
-      layout.annotations =
-        xk === 'S'
-          ? [...new Set(optLegs().map((l) => l.K))].map((k) => ({
-              x: k,
-              y: 0,
-              yref: 'paper',
-              xref: 'x',
-              text: 'K',
-              showarrow: false,
-              yanchor: 'bottom',
-              font: { color: th.muted, size: 11, family: 'STIX Two Text, serif' },
-            }))
-          : [];
-    } else if (ref !== null)
-      layout.annotations = [
-        {
-          x: ref,
-          y: 0,
-          yref: 'paper',
-          xref: 'x',
-          text: xk === 'S' ? 'K' : 'S',
-          showarrow: false,
-          yanchor: 'bottom',
-          font: { color: th.muted, size: 11, family: 'STIX Two Text, serif' },
-        },
-      ];
-    if (state.freeze) {
-      if (!frozenY) {
-        const all = traces.flatMap((t) => t.y).filter(isFinite);
-        const lo = Math.min(...all),
-          hi = Math.max(...all);
-        const pad = (hi - lo) * 0.08 || 1;
-        frozenY = [lo - pad, hi + pad];
-      }
-      layout.yaxis.range = frozenY;
-      layout.yaxis.autorange = false;
+  }
+  return traces;
+}
+
+/** Strategy: one dashed line per leg. */
+function legTraces(g, xk, xs, th) {
+  if (!state.showLegs || state.legs.length < 2 || g === 'price') return [];
+  return state.legs.map((l, i) => ({
+    x: xs,
+    y: xs.map((x) => legRaw(l, g, { ...state.p, [xk]: x }) * scaleOf(g)),
+    type: 'scatter',
+    mode: 'lines',
+    name: legLabel(l),
+    line: { color: th.legs[i % th.legs.length], width: 1.3, dash: 'dash' },
+    hovertemplate: `${legLabel(l)}<br>${PARAMS[xk].sym} = ${hoverValue(xk, 'x')}<br>%{y:.5g}<extra></extra>`,
+  }));
+}
+
+/** x values where ys crosses `level`, by linear interpolation. */
+function crossings(xs, ys, level) {
+  const out = [];
+  for (let i = 1; i < xs.length; i++) {
+    const a = ys[i - 1] - level;
+    const b = ys[i] - level;
+    if (a === 0) out.push(xs[i - 1]);
+    else if (a * b < 0) out.push(xs[i - 1] + ((xs[i] - xs[i - 1]) * a) / (a - b));
+  }
+  return out;
+}
+
+/** Strategy price vs spot: value at the earliest expiry, today's cost and the break-evens. */
+function payoffTraces(xs, th) {
+  const expiryName = sameExpiry() ? 'At expiry' : 'At earliest expiry';
+  const atExpiry = xs.map((x) => greekValue('price', { ...state.p, S: x, T: 1e-6 }, 's'));
+  const cost = greekValue('price', state.p, 's');
+  const breakEvens = crossings(xs, atExpiry, cost);
+  const traces = [
+    {
+      x: xs,
+      y: atExpiry,
+      type: 'scatter',
+      mode: 'lines',
+      name: expiryName,
+      line: { color: th.ink, width: 1.6, dash: 'dot' },
+      hovertemplate: `${expiryName}<br>S = %{x:.4g}<br>Value = %{y:.5g}<extra></extra>`,
+    },
+    {
+      x: [xs[0], xs[xs.length - 1]],
+      y: [cost, cost],
+      type: 'scatter',
+      mode: 'lines',
+      name: 'Cost today',
+      line: { color: th.muted, width: 1 },
+      hoverinfo: 'skip',
+    },
+  ];
+  if (breakEvens.length) {
+    traces.push({
+      x: breakEvens,
+      y: breakEvens.map(() => cost),
+      type: 'scatter',
+      mode: 'markers',
+      name: 'Break-even',
+      marker: { symbol: 'diamond', size: 9, color: th.ink, line: { color: th.panel, width: 1.5 } },
+      hovertemplate: 'Break-even<br>S = %{x:.2f}<extra></extra>',
+    });
+  }
+  return { traces, breakEvens, expiryName };
+}
+
+function renderCurve(th) {
+  const g = state.greek;
+  const xk = state.x;
+  const strat = state.type === 's';
+  const traces = curveTraces(g, xk, 260, th, false);
+  const xs = traces[0].x;
+  let payoff = null;
+  if (strat) {
+    traces.push(...legTraces(g, xk, xs, th));
+    if (g === 'price' && xk === 'S') {
+      payoff = payoffTraces(xs, th);
+      traces.push(...payoff.traces);
     }
-    const pre =
-      state.type === 's' ? `${PRESETS[state.preset] ? PRESETS[state.preset].n : 'Custom'}: position ` : '';
-    $('chartTitle').innerHTML =
-      `${pre}${pre ? GBY[g].n.toLowerCase() : GBY[g].n} vs ${PARAMS[xk].name}<span class="d">${GBY[g].d}</span>`;
-    $('chartHint').textContent =
-      'Dot = current inputs · dotted line = current ' +
-      PARAMS[xk].sym +
-      (state.ov !== 'none' && state.ov !== xk ? ' · thick line = current ' + PARAMS[state.ov].sym : '');
-    Plotly.react('curve', traces, layout, CFG);
   }
 
-  // ---------------- surface / heatmap ----------------
-  function renderSurface(th, heat) {
-    const g = state.greek,
-      xk = state.x,
-      yk = state.y;
-    const t = state.type === 's' ? 's' : state.type === 'p' ? 'p' : 'c';
-    const n = heat ? 90 : 56;
-    const xs = linspace(...range(xk), n),
-      ys = linspace(...range(yk), n);
-    const z = ys.map((yv) =>
-      xs.map((xv) => {
-        const p = Object.assign({}, state.p, { [xk]: xv, [yk]: yv });
-        return val(g, p, t);
-      }),
-    );
-    const flat = z.flat().filter(isFinite);
-    // clip extreme tails so near-expiry spikes don't wash out the color scale
-    const sorted = flat.slice().sort((a, b) => a - b);
-    const qlo = sorted[Math.floor(sorted.length * 0.01)],
-      qhi = sorted[Math.floor(sorted.length * 0.99)];
-    const signed = qlo < 0 && qhi > 0;
-    const cs = signed
-      ? [
-          [0, th.lo],
-          [0.5, th.mid],
-          [1, th.hi],
-        ]
-      : qhi <= 0
-        ? [
-            [0, th.rampC[4]],
-            [1, th.rampC[0]],
-          ]
-        : [
-            [0, th.rampC[0]],
-            [1, th.rampC[4]],
-          ];
-    const lim = Math.max(Math.abs(qlo), Math.abs(qhi));
-    const common = {
+  const withLegend = state.type === 'b' || strat || state.overlay !== 'none';
+  const layout = baseLayout(th, {
+    xaxis: axis(th, axisLabel(xk), PARAMS[xk].pct),
+    yaxis: axis(th, `${GREEK[g].name} (${unitOf(g)})`),
+    legend: {
+      orientation: 'h',
+      y: 1.02,
+      yanchor: 'bottom',
+      x: 0,
+      font: { color: th.ink2, size: 12 },
+      bgcolor: 'rgba(0,0,0,0)',
+    },
+    margin: { l: 64, r: 16, t: withLegend ? 44 : 10, b: 48 },
+    shapes: [vline(th, state.p[xk])],
+    hovermode: 'closest',
+  });
+
+  // mark the strike(s) when spot is on the x-axis, and spot when strike is
+  if (strat && xk === 'S')
+    layout.annotations = [...new Set(optionLegs().map((l) => l.K))].map((k) => axisMarker(th, k, 'K'));
+  else if (!strat && xk === 'S') layout.annotations = [axisMarker(th, state.p.K, 'K')];
+  else if (!strat && xk === 'K') layout.annotations = [axisMarker(th, state.p.S, 'S')];
+
+  if (state.freeze) {
+    if (!frozenY) {
+      const all = traces.flatMap((t) => t.y).filter(Number.isFinite);
+      const lo = Math.min(...all);
+      const hi = Math.max(...all);
+      const pad = (hi - lo) * 0.08 || 1;
+      frozenY = [lo - pad, hi + pad];
+    }
+    Object.assign(layout.yaxis, { range: frozenY, autorange: false });
+  }
+
+  setTitle(`${chartSubject(state.type, g)} vs ${PARAMS[xk].name}`, GREEK[g].deriv);
+  let hint = 'Dot = current inputs.';
+  if (state.overlay !== 'none' && state.overlay !== xk)
+    hint += ` Thick line = current ${PARAMS[state.overlay].sym}.`;
+  if (payoff) {
+    const values = payoff.breakEvens.map((x) => x.toFixed(2));
+    const list =
+      values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values.join('');
+    hint += list
+      ? ` Break-even ${payoff.expiryName.toLowerCase()}: S = ${list}.`
+      : ' No break-even in this range.';
+  }
+  $('chartHint').textContent = hint;
+
+  Plotly.react('curve', traces, layout, PLOT_CONFIG);
+}
+
+/* ===================== Surface 3D and Heatmap views ===================== */
+
+function renderSurface(th, heat) {
+  const g = state.greek;
+  const xk = state.x;
+  const yk = state.y;
+  const t = state.type === 'b' ? 'c' : state.type; // one surface at a time
+  const n = heat ? 90 : 56;
+  const xs = linspace(...range(xk), n);
+  const ys = linspace(...range(yk), n);
+  const z = ys.map((yv) => xs.map((xv) => greekValue(g, { ...state.p, [xk]: xv, [yk]: yv }, t)));
+
+  // clip the color scale to the 1st-99th percentile so near-expiry spikes don't wash it out
+  const sorted = z
+    .flat()
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const lo = sorted[Math.floor(sorted.length * 0.01)];
+  const hi = sorted[Math.floor(sorted.length * 0.99)];
+  const signed = lo < 0 && hi > 0;
+  const lim = Math.max(Math.abs(lo), Math.abs(hi));
+  const [cmin, cmax] = signed ? [-lim, lim] : [lo, hi];
+  let colorscale;
+  if (signed)
+    colorscale = [
+      [0, th.lo],
+      [0.5, th.mid],
+      [1, th.hi],
+    ];
+  else if (hi <= 0)
+    colorscale = [
+      [0, th.rampC[4]],
+      [1, th.rampC[0]],
+    ];
+  else
+    colorscale = [
+      [0, th.rampC[0]],
+      [1, th.rampC[4]],
+    ];
+
+  const hover = `${PARAMS[xk].sym} = ${hoverValue(xk, 'x')}<br>${PARAMS[yk].sym} = ${hoverValue(yk, 'y')}<br>${GREEK[g].name} = %{z:.5g}<extra></extra>`;
+  const colorbar = {
+    thickness: 10,
+    outlinewidth: 0,
+    tickfont: { color: th.muted, family: th.mono, size: 10 },
+    title: { text: unitOf(g), font: { color: th.ink2, size: 11 }, side: 'right' },
+  };
+  const cx = state.p[xk];
+  const cy = state.p[yk];
+  const cz = greekValue(g, state.p, t);
+  const currentHover = `Current: ${GREEK[g].name} = ${fmtNum(cz)}<extra></extra>`;
+
+  setTitle(`${chartSubject(t, g)} vs ${PARAMS[xk].name} and ${PARAMS[yk].name}`, GREEK[g].deriv);
+  const callOnly = state.type === 'b' ? ' Showing the call; pick Put for the put.' : '';
+  $('chartHint').textContent = heat
+    ? `Cross = current inputs. Colors clipped to the 1st–99th percentile.${callOnly}`
+    : `Dot = current inputs.${callOnly}`;
+
+  if (heat) {
+    const surface = {
+      type: 'heatmap',
+      zsmooth: 'best',
       x: xs,
       y: ys,
       z,
-      colorscale: cs,
-      colorbar: {
-        thickness: 10,
-        outlinewidth: 0,
-        tickfont: { color: th.muted, family: 'IBM Plex Mono, monospace', size: 10 },
-        title: { text: unitOf(g), font: { color: th.ink2, size: 11 }, side: 'right' },
-      },
-      hovertemplate: `${PARAMS[xk].sym} = %{x${PCT[xk] ? ':.2%' : ':.4g'}}<br>${PARAMS[yk].sym} = %{y${PCT[yk] ? ':.2%' : ':.4g'}}<br>${GBY[g].n} = %{z:.5g}<extra></extra>`,
+      colorscale,
+      colorbar,
+      zmin: cmin,
+      zmax: cmax,
+      hovertemplate: hover,
     };
-    if (signed) {
-      common.cmin = -lim;
-      common.cmax = lim;
-      common.zmin = -lim;
-      common.zmax = lim;
-    } else {
-      common.cmin = qlo;
-      common.cmax = qhi;
-      common.zmin = qlo;
-      common.zmax = qhi;
-    }
-    const cx = state.p[xk],
-      cy = state.p[yk],
-      cz = val(g, state.p, t);
-    const tlabel = t === 'c' ? 'Call' : t === 'p' ? 'Put' : 'Position';
-    $('chartTitle').innerHTML =
-      `${tlabel} ${GBY[g].n} over ${PARAMS[xk].sym} × ${PARAMS[yk].sym}<span class="d">${GBY[g].d}</span>`;
-    $('chartHint').textContent =
-      (state.type === 'b' ? 'Showing the call (pick Put to switch). ' : '') +
-      (heat
-        ? 'Cross = current inputs. Color clipped to the 1st–99th percentile.'
-        : 'Drag to rotate · scroll to zoom · dot = current inputs.');
-    if (heat) {
-      const tr = Object.assign({ type: 'heatmap', zsmooth: 'best' }, common);
-      delete tr.cmin;
-      delete tr.cmax;
-      const pt = {
-        x: [cx],
-        y: [cy],
-        type: 'scatter',
-        mode: 'markers',
-        marker: { symbol: 'x-thin', size: 14, line: { width: 2.5, color: th.mark } },
-        hovertemplate: `Current: ${GBY[g].n} = ${cz.toPrecision(5)}<extra></extra>`,
-        showlegend: false,
-      };
-      const layout = baseLayout(th, {
-        xaxis: axis(th, AXLABEL[xk], PCT[xk]),
-        yaxis: axis(th, AXLABEL[yk], PCT[yk]),
-        margin: { l: 64, r: 10, t: 10, b: 48 },
-      });
-      Plotly.react('surface', [tr, pt], layout, CFG);
-    } else {
-      const tr = Object.assign(
-        {
-          type: 'surface',
-          showscale: true,
-          contours: { z: { show: true, usecolormap: true, project: { z: true }, width: 1 } },
-          lighting: { ambient: 0.85, diffuse: 0.4, specular: 0.08 },
-        },
-        common,
-      );
-      delete tr.zmin;
-      delete tr.zmax;
-      const pt = {
-        x: [cx],
-        y: [cy],
-        z: [cz],
-        type: 'scatter3d',
-        mode: 'markers',
-        marker: { size: 5, color: th.mark, line: { color: th.panel, width: 1 } },
-        hovertemplate: `Current: ${GBY[g].n} = ${cz.toPrecision(5)}<extra></extra>`,
-        showlegend: false,
-      };
-      const ax3 = (title, pct) => ({
-        title: { text: title, font: { size: 11, color: th.ink2 } },
-        gridcolor: th.grid,
-        zerolinecolor: th.line,
-        linecolor: th.line,
-        backgroundcolor: 'rgba(0,0,0,0)',
-        showbackground: false,
-        tickfont: { color: th.muted, size: 10 },
-        tickformat: pct ? '.0%' : undefined,
-      });
-      const prev = document.getElementById('surface').layout;
-      const camera =
-        prev && prev.scene && prev.scene.camera ? prev.scene.camera : { eye: { x: 1.55, y: -1.55, z: 0.95 } };
-      const layout = baseLayout(th, {
-        margin: { l: 0, r: 0, t: 0, b: 0 },
-        scene: {
-          xaxis: ax3(PARAMS[xk].sym, PCT[xk]),
-          yaxis: ax3(PARAMS[yk].sym, PCT[yk]),
-          zaxis: ax3(GBY[g].n),
-          camera,
-          aspectmode: 'manual',
-          aspectratio: { x: 1.2, y: 1.2, z: 0.8 },
-        },
-        uirevision: 'keep',
-      });
-      Plotly.react('surface', [tr, pt], layout, CFG);
-    }
+    const current = {
+      x: [cx],
+      y: [cy],
+      type: 'scatter',
+      mode: 'markers',
+      marker: { symbol: 'x-thin', size: 14, line: { width: 2.5, color: th.mark } },
+      hovertemplate: currentHover,
+      showlegend: false,
+    };
+    const layout = baseLayout(th, {
+      xaxis: axis(th, axisLabel(xk), PARAMS[xk].pct),
+      yaxis: axis(th, axisLabel(yk), PARAMS[yk].pct),
+      margin: { l: 64, r: 10, t: 10, b: 48 },
+    });
+    Plotly.react('surface', [surface, current], layout, PLOT_CONFIG);
+    return;
   }
 
-  // ---------------- grid of all greeks ----------------
-  const gridEl = $('grid');
-  const miniIds = {};
-  G.forEach((g) => {
-    const d = document.createElement('div');
-    d.className = 'mini';
-    d.tabIndex = 0;
-    d.setAttribute('role', 'button');
-    d.innerHTML = `<div class="t">${g.n}<span></span></div><div class="p" id="mini-${g.k}"></div>`;
-    d.addEventListener('click', () => {
-      state.greek = g.k;
-      state.tab = 'curve';
-      syncControls();
-      schedule();
-    });
-    d.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        d.click();
-      }
-    });
-    gridEl.appendChild(d);
-    miniIds[g.k] = d;
+  const surface = {
+    type: 'surface',
+    x: xs,
+    y: ys,
+    z,
+    colorscale,
+    colorbar,
+    cmin,
+    cmax,
+    hovertemplate: hover,
+    showscale: true,
+    contours: { z: { show: true, usecolormap: true, project: { z: true }, width: 1 } },
+    lighting: { ambient: 0.85, diffuse: 0.4, specular: 0.08 },
+  };
+  const current = {
+    x: [cx],
+    y: [cy],
+    z: [cz],
+    type: 'scatter3d',
+    mode: 'markers',
+    marker: { size: 5, color: th.mark, line: { color: th.panel, width: 1 } },
+    hovertemplate: currentHover,
+    showlegend: false,
+  };
+  const prev = $('surface').layout;
+  const camera = prev?.scene?.camera ?? { eye: { x: 1.55, y: -1.55, z: 0.95 } };
+  const layout = baseLayout(th, {
+    margin: { l: 0, r: 0, t: 0, b: 0 },
+    scene: {
+      xaxis: axis3d(th, PARAMS[xk].sym, PARAMS[xk].pct),
+      yaxis: axis3d(th, PARAMS[yk].sym, PARAMS[yk].pct),
+      zaxis: axis3d(th, GREEK[g].name),
+      camera,
+      aspectmode: 'manual',
+      aspectratio: { x: 1.2, y: 1.2, z: 0.8 },
+    },
+    uirevision: 'keep',
   });
-  function renderGrid(th) {
-    $('chartTitle').innerHTML =
-      `All Greeks vs ${PARAMS[state.x].name}<span class="d">${PARAMS[state.x].sym}</span>`;
-    $('chartHint').textContent = 'Click any panel to open it as the main curve.';
-    G.forEach((g) => {
-      miniIds[g.k].querySelector('.t span').textContent = unitOf(g.k);
-      const traces = curveTraces(g.k, state.x, 120, th, true);
-      const layout = baseLayout(th, {
-        margin: { l: 44, r: 8, t: 4, b: 24 },
-        showlegend: false,
-        hovermode: 'x',
-        xaxis: Object.assign(axis(th, '', PCT[state.x]), { title: null, nticks: 5 }),
-        yaxis: Object.assign(axis(th, ''), { title: null, nticks: 5, tickformat: '.2~g' }),
-        shapes: [
-          {
-            type: 'line',
-            xref: 'x',
-            yref: 'paper',
-            x0: state.p[state.x],
-            x1: state.p[state.x],
-            y0: 0,
-            y1: 1,
-            line: { color: th.muted, width: 1, dash: 'dot' },
-          },
-        ],
-      });
-      traces.forEach((t) => {
-        if (t.mode === 'lines') t.hovertemplate = `%{y:.4g}<extra>${t.name}</extra>`;
-      });
-      Plotly.react('mini-' + g.k, traces, layout, { displayModeBar: false, responsive: true });
-    });
-  }
+  Plotly.react('surface', [surface, current], layout, PLOT_CONFIG);
+}
 
-  // ---------------- table + formula ----------------
-  function renderTable() {
-    const R = bsm(state.p);
-    $('d12').innerHTML =
-      `<span style="font-family:var(--math)"><i>d</i><sub>1</sub> = ${R.d1.toFixed(4)} · <i>d</i><sub>2</sub> = ${R.d2.toFixed(4)}</span>`;
-    const sc = (k) => (state.units ? GBY[k].sc : 1);
-    const thead = document.querySelector('.bottom table thead tr');
-    if (state.type === 's') {
-      const cols = catColors();
-      thead.innerHTML = `<th>Greek</th><th>Position</th>${state.legs.map((l, i) => `<th title="${legLabel(l)}"><span class="sw" style="background:${cols[i % cols.length]}"></span>Leg ${i + 1}</th>`).join('')}<th>Unit</th>`;
-      $('tbody').innerHTML = G.map((g) => {
-        const parts = state.legs.map((l) => legRaw(l, g.k, state.p) * sc(g.k));
-        const tot = parts.reduce((a, b) => a + b, 0);
-        return `<tr data-k="${g.k}" class="${g.k === state.greek ? 'sel' : ''}"><td>${g.n}<span class="sym">${g.d}</span></td>
-        <td class="n${tot < 0 ? ' neg' : ''}"><b>${fmtNum(tot)}</b></td>${parts.map((v) => `<td class="n${v < 0 ? ' neg' : ''}">${fmtNum(v)}</td>`).join('')}<td class="u">${unitOf(g.k)}</td></tr>`;
-      }).join('');
-      state.legs.forEach((l, i) => {
-        const up = l.type === 's' ? state.p.S : legRaw(Object.assign({}, l, { qty: 1 }), 'price', state.p);
-        const e1 = $('lp-' + i),
-          e2 = $('lv-' + i);
-        if (e1) e1.textContent = fmtNum(up);
-        if (e2) e2.textContent = fmtNum(up * l.qty);
-      });
-      const net = val('price', Object.assign({}, state.p), 's') / (state.units ? GBY.price.sc : 1);
-      $('netHint').textContent =
-        net >= 0 ? `Net debit ${net.toFixed(2)} (you pay)` : `Net credit ${(-net).toFixed(2)} (you receive)`;
-      return;
-    }
-    thead.innerHTML = '<th>Greek</th><th>Call</th><th>Put</th><th>Unit</th>';
-    $('tbody').innerHTML = G.map((g) => {
-      const c = R.c[g.k] * sc(g.k),
-        p = R.p[g.k] * sc(g.k);
-      return `<tr data-k="${g.k}" class="${g.k === state.greek ? 'sel' : ''}"><td>${g.n}<span class="sym">${g.d}</span></td>
-      <td class="n${c < 0 ? ' neg' : ''}">${fmtNum(c)}</td><td class="n${p < 0 ? ' neg' : ''}">${fmtNum(p)}</td><td class="u">${unitOf(g.k)}</td></tr>`;
+/* ===================== All Greeks view ===================== */
+
+function renderGrid(th) {
+  const xk = state.x;
+  setTitle(`All Greeks vs ${PARAMS[xk].name}`);
+  $('chartHint').textContent = 'Dot = current inputs.';
+  GREEKS.forEach((g) => {
+    miniPanels[g.key].querySelector('.t span').textContent = unitOf(g.key);
+    const traces = curveTraces(g.key, xk, 120, th, true);
+    traces.forEach((t) => {
+      if (t.mode === 'lines') t.hovertemplate = `%{y:.4g}<extra>${t.name}</extra>`;
+    });
+    const layout = baseLayout(th, {
+      margin: { l: 44, r: 8, t: 4, b: 24 },
+      showlegend: false,
+      hovermode: 'x',
+      xaxis: { ...axis(th, '', PARAMS[xk].pct), title: null, nticks: 5 },
+      yaxis: { ...axis(th, ''), title: null, nticks: 5, tickformat: '.2~g' },
+      shapes: [vline(th, state.p[xk])],
+    });
+    Plotly.react(`mini-${g.key}`, traces, layout, MINI_CONFIG);
+  });
+}
+
+/* ===================== Greeks table ===================== */
+
+function greekCell(v, bold) {
+  const text = bold ? `<b>${fmtNum(v)}</b>` : fmtNum(v);
+  return `<td class="n${v < 0 ? ' neg' : ''}">${text}</td>`;
+}
+function greekRow(g, cells) {
+  return `<tr data-k="${g.key}" class="${g.key === state.greek ? 'sel' : ''}">
+    <td>${g.name}<span class="d">${g.deriv}</span></td>${cells}<td class="u">${unitOf(g.key)}</td></tr>`;
+}
+
+function renderTable() {
+  const strat = state.type === 's';
+  const R = bsm(state.p);
+  // d1 and d2 use the K slider, which a strategy does not use
+  $('d12').innerHTML = strat
+    ? ''
+    : `<i>d</i><sub>1</sub> = ${R.d1.toFixed(4)} · <i>d</i><sub>2</sub> = ${R.d2.toFixed(4)}`;
+
+  if (!strat) {
+    $('tableHead').innerHTML = '<tr><th>Greek</th><th>Call</th><th>Put</th><th>Unit</th></tr>';
+    $('tbody').innerHTML = GREEKS.map((g) => {
+      const sc = scaleOf(g.key);
+      return greekRow(g, greekCell(R.c[g.key] * sc) + greekCell(R.p[g.key] * sc));
     }).join('');
+    return;
   }
-  $('tbody').addEventListener('click', (e) => {
-    const tr = e.target.closest('tr');
-    if (!tr) return;
-    state.greek = tr.dataset.k;
-    greekSel.value = state.greek;
-    frozenY = null;
-    if (state.tab === 'grid') state.tab = 'curve';
-    syncControls();
-    schedule();
-  });
 
-  function renderFormula() {
-    const g = GBY[state.greek];
-    const lines =
-      (state.type === 's'
-        ? `<div><span class="lab">Book</span>${g.n}<sub>position</sub> = Σ<sub><i>i</i></sub> <i>q<sub>i</sub></i> · ${g.n}(<i>K<sub>i</sub></i>, <i>T<sub>i</sub></i>) &nbsp;<span style="font-family:var(--sans);font-size:12px;color:var(--muted)">(stock leg: Δ = 1, others 0)</span></div>`
-        : '') +
-      (g.f.b
-        ? `<div><span class="lab">C & P</span>${g.f.b}</div>`
-        : `<div><span class="lab">Call</span>${g.f.c}</div><div><span class="lab">Put</span>${g.f.p}</div>`);
-    const scaleNote =
-      state.units && g.sc !== 1
-        ? `<p class="note">Trader units: raw formula × ${g.sc === 0.01 ? '1/100' : g.sc === 1 / 365 ? '1/365' : g.sc === 1e-4 ? '1/10,000' : g.sc === 1e-6 ? '1/1,000,000' : '1/(100·365)'}.</p>`
-        : '';
-    const signNote =
-      g.k === 'veta' || g.k === 'color'
-        ? `<p class="note">Sign: shown as ∂/∂t (calendar decay), consistent with theta and charm. Wikipedia states veta and color as ∂/∂τ, which flips the sign (自己推理, checked numerically by finite differences).</p>`
-        : '';
-    $('fx').innerHTML =
-      `<h3>${g.n} <span style="font-family:var(--math);font-weight:400;color:var(--ink-2)">${g.d}</span></h3>
+  const colors = cssList('--cat');
+  const legHeads = state.legs
+    .map(
+      (l, i) =>
+        `<th title="${legLabel(l)}"><span class="sw" style="background:${colors[i % colors.length]}"></span>Leg ${i + 1}</th>`,
+    )
+    .join('');
+  $('tableHead').innerHTML = `<tr><th>Greek</th><th>Position</th>${legHeads}<th>Unit</th></tr>`;
+  $('tbody').innerHTML = GREEKS.map((g) => {
+    const parts = state.legs.map((l) => legRaw(l, g.key, state.p) * scaleOf(g.key));
+    const total = parts.reduce((a, b) => a + b, 0);
+    return greekRow(g, greekCell(total, true) + parts.map((v) => greekCell(v)).join(''));
+  }).join('');
+
+  // price and value columns of the legs table
+  state.legs.forEach((l, i) => {
+    const unitPrice = l.type === 's' ? state.p.S : legRaw({ ...l, qty: 1 }, 'price', state.p);
+    const priceCell = $(`lp-${i}`);
+    const valueCell = $(`lv-${i}`);
+    if (priceCell) priceCell.textContent = fmtNum(unitPrice);
+    if (valueCell) valueCell.textContent = fmtNum(unitPrice * l.qty);
+  });
+  const net = state.legs.reduce((sum, l) => sum + legRaw(l, 'price', state.p), 0);
+  $('netHint').textContent =
+    net >= 0 ? `Net debit ${net.toFixed(2)} (you pay)` : `Net credit ${(-net).toFixed(2)} (you receive)`;
+}
+
+/* ===================== Formula card ===================== */
+
+function renderFormula() {
+  const g = GREEK[state.greek];
+  const lines = [];
+  if (state.type === 's') {
+    lines.push(
+      `<div><span class="lab">Position</span>${g.name}<sub>position</sub> = Σ<sub><i>i</i></sub> <i>q<sub>i</sub></i> · ${g.name}(<i>K<sub>i</sub></i>, <i>T<sub>i</sub></i>)</div>`,
+    );
+  }
+  if (g.formula.both) lines.push(`<div><span class="lab">Both</span>${g.formula.both}</div>`);
+  else
+    lines.push(
+      `<div><span class="lab">Call</span>${g.formula.call}</div>`,
+      `<div><span class="lab">Put</span>${g.formula.put}</div>`,
+    );
+  lines.push(
+    '<div><span class="lab">where</span><i>d</i><sub>1</sub> = [ln(<i>S</i>/<i>K</i>) + (<i>r</i> − <i>q</i> + <i>σ</i>²/2)<i>T</i>] / (<i>σ</i>√<i>T</i>)</div>',
+    '<div><span class="lab"></span><i>d</i><sub>2</sub> = <i>d</i><sub>1</sub> − <i>σ</i>√<i>T</i></div>',
+  );
+
+  const vars = [
+    '<li><b>S</b> spot price</li>',
+    '<li><b>K</b> strike</li>',
+    '<li><b>T</b> time to expiry (years)</li>',
+    '<li><b>σ</b> annualized volatility</li>',
+    '<li><b>r</b> continuous risk-free rate</li>',
+    '<li><b>q</b> continuous dividend yield</li>',
+    '<li><b>N(·)</b> standard normal CDF</li>',
+    '<li><b>n(·)</b> standard normal PDF</li>',
+    '<li><b>ν</b> vega, <b>Γ</b> gamma</li>',
+  ];
+  if (state.type === 's')
+    vars.push('<li><b>q<sub>i</sub></b> signed quantity of leg <i>i</i> (not the dividend yield)</li>');
+
+  const notes = [];
+  if (state.units && g.scale !== 1) notes.push(`Trader units: raw formula × ${g.scaleLabel}.`);
+  if (state.type === 's')
+    notes.push('Stock legs count as price = <i>S</i>, delta = 1 and 0 for every other Greek.');
+  if (g.note) notes.push(g.note);
+
+  $('fx').innerHTML = `<h3>${g.name}<span class="d">${g.deriv}</span></h3>
     <p class="def">${g.def}</p>
-    <div class="eq">${lines}
-      <div><span class="lab">where</span><i>d</i><sub>1</sub> = [ln(<i>S</i>/<i>K</i>) + (<i>r</i> − <i>q</i> + <i>σ</i>²/2)<i>T</i>] / (<i>σ</i>√<i>T</i>), &nbsp; <i>d</i><sub>2</sub> = <i>d</i><sub>1</sub> − <i>σ</i>√<i>T</i></div>
-    </div>
-    <ul class="vars">
-      <li><b>S</b> spot price</li><li><b>K</b> strike</li><li><b>T</b> time to expiry (years)</li>
-      <li><b>σ</b> annualized volatility</li><li><b>r</b> continuous risk-free rate</li><li><b>q</b> continuous dividend yield</li>
-      <li><b>N(·)</b> standard normal CDF</li>${state.type === 's' ? '<li><b>q<sub>i</sub></b> signed quantity of leg <i>i</i> (not the dividend yield)</li>' : ''}<li><b>n(·)</b> standard normal PDF</li><li><b>ν</b> vega, <b>Γ</b> gamma</li>
-    </ul>
-    ${scaleNote}${signNote}
-    <p class="intuit">${g.why}</p>
-    <p class="src">Source: <a href="https://en.wikipedia.org/wiki/Greeks_(finance)" target="_blank" rel="noopener">Greeks (finance), Wikipedia</a> · Hull, <i>Options, Futures, and Other Derivatives</i>, ch. 19. Every formula here was checked against finite differences.</p>`;
-  }
+    <div class="eq">${lines.join('')}</div>
+    <ul class="vars">${vars.join('')}</ul>
+    ${notes.map((n) => `<p class="note">${n}</p>`).join('')}
+    <p class="intuit"><b>Try this:</b> ${g.tip}</p>
+    <p class="src">Sources: <a href="https://en.wikipedia.org/wiki/Greeks_(finance)" target="_blank" rel="noopener">Greeks (finance), Wikipedia</a>
+      · J. C. Hull, <i>Options, Futures, and Other Derivatives</i>, chapter “The Greek Letters”.
+      Every formula is checked against finite differences in test/greeks.test.js.</p>`;
+}
 
-  // ---------------- render loop ----------------
-  let raf = null;
-  function schedule() {
-    if (raf) return;
-    raf = requestAnimationFrame(() => {
-      raf = null;
-      render();
-      save();
-    });
-  }
-  function render() {
-    renderTable();
-    renderFormula();
-    if (!hasPlot) return;
-    const th = theme();
-    if (state.tab === 'curve') renderCurve(th);
-    else if (state.tab === 'surface') renderSurface(th, false);
-    else if (state.tab === 'heat') renderSurface(th, true);
-    else renderGrid(th);
-  }
-  // re-render on theme changes
-  new MutationObserver(() => schedule()).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ['data-theme'],
+/* ===================== Render loop and start-up ===================== */
+
+let raf = null;
+function schedule() {
+  if (raf) return;
+  raf = requestAnimationFrame(() => {
+    raf = null;
+    render();
+    saveState();
   });
-  try {
-    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => schedule());
-  } catch (e) {}
+}
 
+function render() {
+  renderTable();
+  renderFormula();
+  if (!hasPlot) return;
+  const th = theme();
+  if (state.tab === 'curve') renderCurve(th);
+  else if (state.tab === 'surface') renderSurface(th, false);
+  else if (state.tab === 'heat') renderSurface(th, true);
+  else renderGrid(th);
+}
+
+function init(plotly) {
+  hasPlot = plotly;
+  loadState();
+  if (!state.legs.length) state.legs = buildPreset(defaultPresetKey());
+  normalizeAxes();
+  buildControls();
+  bindEvents();
   buildLegRows();
   syncControls();
   render();
 }
+
+// Plotly comes from jsDelivr in index.html; try cdnjs if that failed, and run without charts if both fail.
+(function boot() {
+  if (window.Plotly) return init(true);
+  const s = document.createElement('script');
+  s.src = PLOTLY_FALLBACK_URL;
+  s.onload = () => init(true);
+  s.onerror = () => {
+    $('curve').innerHTML =
+      '<div class="fallback">The chart library could not load. The table and formulas below still update.</div>';
+    init(false);
+  };
+  document.head.appendChild(s);
+})();
