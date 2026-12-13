@@ -4,7 +4,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { bsm, ncdf } = require('../js/bsm.js');
+const { bsm, ncdf, ncdfInv, strikeForDelta } = require('../js/bsm.js');
 
 const CASES = [
   { S: 100, K: 100, T: 0.5, sig: 0.2, r: 0.04, q: 0 }, // at the money
@@ -76,4 +76,39 @@ test('normal CDF matches known values', () => {
   ];
   for (const [x, want] of known)
     assert.ok(Math.abs(ncdf(x) - want) < 2e-7, `N(${x}) = ${ncdf(x)}, want ${want}`);
+});
+
+test('inverse normal CDF undoes N(x)', () => {
+  for (const p of [1e-6, 0.001, 0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98, 0.999]) {
+    assert.ok(Math.abs(ncdf(ncdfInv(p)) - p) < 1e-12 + 1e-9 * p, `N(N⁻¹(${p})) = ${ncdf(ncdfInv(p))}`);
+  }
+  assert.ok(Number.isNaN(ncdfInv(0)) && Number.isNaN(ncdfInv(1)));
+});
+
+test('strikeForDelta gives back the requested delta', () => {
+  for (const p of CASES) {
+    for (const [type, delta] of [
+      ['c', 0.1],
+      ['c', 0.25],
+      ['c', 0.5],
+      ['c', 0.75],
+      ['p', -0.1],
+      ['p', -0.25],
+      ['p', -0.5],
+    ]) {
+      const K = strikeForDelta(p, type, delta);
+      const got = bsm({ ...p, K })[type].delta;
+      assert.ok(
+        Math.abs(got - delta) < 1e-7,
+        `${type} delta ${delta} at ${JSON.stringify(p)}: K = ${K}, delta ${got}`,
+      );
+    }
+  }
+});
+
+test('strikeForDelta returns NaN when no strike can reach the delta', () => {
+  const p = { S: 100, K: 100, T: 1, sig: 0.2, r: 0.03, q: 0.05 }; // max call delta e^(−qT) ≈ 0.951
+  assert.ok(Number.isNaN(strikeForDelta(p, 'c', 0.96)));
+  assert.ok(Number.isNaN(strikeForDelta(p, 'p', -0.96)));
+  assert.ok(Number.isNaN(strikeForDelta(p, 'c', -0.2)));
 });

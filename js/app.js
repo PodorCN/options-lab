@@ -35,6 +35,7 @@ const presetSel = $('presetSel');
 
 let hasPlot = false;
 let frozenY = null; // y-range kept while "Freeze y-axis" is on
+let deltaError = ''; // message from the last failed "Set strike by delta"
 const sliders = {}; // param key -> { row, input, output, name }
 const miniPanels = {}; // greek key -> panel element in the All Greeks view
 
@@ -176,11 +177,14 @@ function sameExpiry() {
   const o = optionLegs();
   return o.every((l) => l.days === o[0].days);
 }
-/** Raw (unscaled) Greek g of one leg, quantity included. p.T is the earliest leg's time to expiry. */
+/** Time to expiry of an option leg, in years. p.T is the earliest leg's time to expiry. */
+function legT(leg, p) {
+  return p.T + (leg.days - frontDays()) / 365;
+}
+/** Raw (unscaled) Greek g of one leg, quantity included. */
 function legRaw(leg, g, p) {
   if (leg.type === 's') return leg.qty * (g === 'price' ? p.S : g === 'delta' ? 1 : 0);
-  const T = p.T + (leg.days - frontDays()) / 365;
-  return leg.qty * bsm({ ...p, K: leg.K, T })[leg.type][g];
+  return leg.qty * bsm({ ...p, K: leg.K, T: legT(leg, p) })[leg.type][g];
 }
 function legLabel(l) {
   const q = (l.qty > 0 ? '+' : '−') + Math.abs(l.qty);
@@ -198,6 +202,32 @@ function syncLegDaysToT() {
     const input = document.querySelector(`#legBody tr[data-i="${i}"] [data-f="days"]`);
     if (input) input.value = l.days;
   });
+}
+
+/* ===================== Strike from delta ===================== */
+
+/** Read a typed delta: 25 means 0.25, and a put's delta is negative whichever sign was typed. */
+function parseDelta(raw, type) {
+  let v = Number(raw);
+  if (raw === '' || !Number.isFinite(v) || v === 0) return NaN;
+  if (Math.abs(v) > 1) v /= 100;
+  return type === 'p' ? -Math.abs(v) : Math.abs(v);
+}
+/**
+ * Strike for a typed delta, or an error message. Rounded to 4 decimals: enough to hit the delta to ~1e-6.
+ * @returns {{K: number} | {error: string}}
+ */
+function solveStrike(raw, type, p) {
+  const name = type === 'c' ? 'call' : 'put';
+  const delta = parseDelta(raw, type);
+  if (Number.isNaN(delta)) return { error: 'Type a delta such as 0.25 (or 25).' };
+  const K = strikeForDelta(p, type, delta);
+  if (!Number.isFinite(K)) {
+    const max = Math.exp(-p.q * p.T).toFixed(4);
+    const span = type === 'c' ? `0 and ${max}` : `−${max} and 0`;
+    return { error: `No strike gives a ${name} delta of ${delta}: it must be between ${span}.` };
+  }
+  return { K: Math.round(K * 1e4) / 1e4 };
 }
 
 /** Greek g for t = 'c', 'p' or 's' (the whole strategy), in the current units. */
@@ -264,7 +294,8 @@ function buildLegRows() {
         <td><span class="sw" style="background:${colors[i % colors.length]}"></span>${n}</td>
         <td><select data-f="type" aria-label="Leg ${n} type">${typeOptions(l.type)}</select></td>
         <td><input data-f="qty" type="number" step="1" value="${l.qty}" aria-label="Leg ${n} quantity"></td>
-        <td><input data-f="K" type="number" step="1" min="1" value="${l.K}" ${noOption} aria-label="Leg ${n} strike"></td>
+        <td><input data-f="K" type="number" step="any" min="1" value="${l.K}" ${noOption} aria-label="Leg ${n} strike"></td>
+        <td><input data-f="delta" type="number" step="0.05" ${noOption} aria-label="Leg ${n} delta per unit; type one to set the strike"></td>
         <td><input data-f="days" type="number" step="1" min="1" value="${l.days}" ${noOption} aria-label="Leg ${n} expiry in days"></td>
         <td class="n" id="lp-${i}"></td>
         <td class="n" id="lv-${i}"></td>
@@ -314,6 +345,8 @@ function syncControls() {
 
   $('modeHint').textContent = MODE_HINTS[state.type];
   $('goLegs').hidden = !strat;
+  $('stratGrp').hidden = !strat;
+  $('deltaGrp').hidden = strat; // legs have their own Delta column
   $('viewDesc').textContent = VIEW_DESCS[state.tab];
 
   $('legsCard').hidden = !strat;
@@ -362,6 +395,7 @@ function bindEvents() {
     b.addEventListener('click', () => {
       const wasStrategy = state.type === 's';
       state.type = b.dataset.v;
+      if (state.type === 'c' || state.type === 'p') $('deltaType').value = state.type;
       if (state.type === 's' && !wasStrategy) {
         if (!state.legs.length) state.legs = buildPreset(defaultPresetKey());
         state.p.T = frontDays() / 365;
@@ -419,6 +453,29 @@ function bindEvents() {
     update({ resetY: true });
   });
 
+  // strike by delta (single options)
+  const setStrikeByDelta = () => {
+    const result = solveStrike($('deltaIn').value, $('deltaType').value, state.p);
+    deltaError = result.error || '';
+    if (result.K !== undefined) {
+      const { min, max } = PARAMS.K;
+      if (result.K < min || result.K > max)
+        deltaError = `That needs K = ${result.K.toFixed(2)}, outside the ${min}–${max} range.`;
+      else state.p.K = result.K;
+    }
+    update({ resetY: true });
+  };
+  $('deltaBtn').addEventListener('click', setStrikeByDelta);
+  $('deltaIn').addEventListener('keydown', (e) => e.key === 'Enter' && setStrikeByDelta());
+  $('deltaIn').addEventListener('input', () => {
+    deltaError = '';
+    schedule();
+  });
+  $('deltaType').addEventListener('change', () => {
+    deltaError = '';
+    schedule();
+  });
+
   // strategy card
   $('goLegs').addEventListener('click', () => $('legsCard').scrollIntoView({ behavior: 'smooth' }));
   $('payoffBtn').addEventListener('click', showPayoff);
@@ -439,7 +496,7 @@ function bindEvents() {
   $('legBody').addEventListener('input', (e) => {
     const tr = e.target.closest('tr');
     const field = e.target.dataset.f;
-    if (!tr || !field) return;
+    if (!tr || !field || field === 'delta') return;
     const l = state.legs[+tr.dataset.i];
     if (field === 'type') {
       l.type = e.target.value;
@@ -452,6 +509,17 @@ function bindEvents() {
     if (field === 'qty') l.qty = v;
     if (field === 'K' && v > 0) l.K = v;
     if (field === 'days' && v >= 1) l.days = Math.round(v);
+    onLegsEdited(false);
+  });
+  $('legBody').addEventListener('change', (e) => {
+    if (e.target.dataset.f !== 'delta') return;
+    const tr = e.target.closest('tr');
+    const l = state.legs[+tr.dataset.i];
+    const result = solveStrike(e.target.value, l.type, { ...state.p, T: legT(l, state.p) });
+    e.target.setCustomValidity(result.error || '');
+    if (result.error) return e.target.reportValidity();
+    l.K = result.K;
+    tr.querySelector('[data-f="K"]').value = l.K;
     onLegsEdited(false);
   });
   $('legBody').addEventListener('click', (e) => {
@@ -1009,6 +1077,12 @@ function renderTable() {
     : `<i>d</i><sub>1</sub> = ${R.d1.toFixed(4)} · <i>d</i><sub>2</sub> = ${R.d2.toFixed(4)}`;
 
   if (!strat) {
+    const t = $('deltaType').value;
+    const name = t === 'c' ? 'call' : 'put';
+    $('deltaMsg').classList.toggle('error', !!deltaError);
+    $('deltaMsg').textContent =
+      deltaError ||
+      `At K = ${state.p.K.toFixed(2)}: ${name} delta ${R[t].delta.toFixed(4)}, ${name} price ${R[t].price.toFixed(4)}.`;
     $('tableHead').innerHTML = '<tr><th>Greek</th><th>Call</th><th>Put</th><th>Unit</th></tr>';
     $('tbody').innerHTML = GREEKS.map((g) => {
       const sc = scaleOf(g.key);
@@ -1027,7 +1101,9 @@ function renderTable() {
   $('tableHead').innerHTML = `<tr><th>Greek</th><th>Position</th>${legHeads}<th>Unit</th></tr>`;
   $('tbody').innerHTML = GREEKS.map((g) => {
     const parts = state.legs.map((l) => legRaw(l, g.key, state.p) * scaleOf(g.key));
-    const total = parts.reduce((a, b) => a + b, 0);
+    let total = parts.reduce((a, b) => a + b, 0);
+    // legs that cancel (e.g. the gammas of a 25-delta risk reversal) leave rounding noise: show it as 0
+    if (Math.abs(total) < 1e-6 * Math.max(...parts.map(Math.abs))) total = 0;
     return greekRow(g, greekCell(total, true) + parts.map((v) => greekCell(v)).join(''));
   }).join('');
 
@@ -1037,6 +1113,11 @@ function renderTable() {
     const priceCell = $(`lp-${i}`);
     const valueCell = $(`lv-${i}`);
     if (priceCell) priceCell.textContent = fmtNum(unitPrice);
+    const deltaInput = document.querySelector(`#legBody tr[data-i="${i}"] [data-f="delta"]`);
+    if (deltaInput && deltaInput !== document.activeElement) {
+      deltaInput.value = l.type === 's' ? 1 : legRaw({ ...l, qty: 1 }, 'delta', state.p).toFixed(4);
+      deltaInput.setCustomValidity('');
+    }
     if (valueCell) valueCell.textContent = fmtNum(unitPrice * l.qty);
   });
   const net = state.legs.reduce((sum, l) => sum + legRaw(l, 'price', state.p), 0);
@@ -1127,6 +1208,7 @@ function init(plotly) {
   buildControls();
   bindEvents();
   buildLegRows();
+  if (state.type === 'c' || state.type === 'p') $('deltaType').value = state.type;
   syncControls();
   render();
 }

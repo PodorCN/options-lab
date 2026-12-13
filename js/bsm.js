@@ -25,6 +25,57 @@ function ncdf(x) {
   return x >= 0 ? 1 - 0.5 * erfc : 0.5 * erfc;
 }
 
+// Acklam's rational approximation of the inverse normal CDF (relative error about 1e-9).
+const INV_A = [
+  -39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716,
+  2.506628277459239,
+];
+const INV_B = [
+  -54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572,
+];
+const INV_C = [
+  -0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968,
+  2.938163982698783,
+];
+const INV_D = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416];
+
+/** Polynomial with coefficients highest power first. */
+function horner(coefs, x) {
+  return coefs.reduce((acc, c) => acc * x + c, 0);
+}
+
+/** Inverse standard normal CDF: the x with N(x) = p, for 0 < p < 1 (NaN otherwise). */
+function ncdfInv(p) {
+  if (!(p > 0 && p < 1)) return NaN;
+  const tail = 0.02425;
+  let x;
+  if (p < tail || p > 1 - tail) {
+    const u = Math.sqrt(-2 * Math.log(Math.min(p, 1 - p)));
+    x = horner(INV_C, u) / (horner(INV_D, u) * u + 1);
+    if (p > 1 - tail) x = -x;
+  } else {
+    const u = p - 0.5;
+    const w = u * u;
+    x = (horner(INV_A, w) * u) / (horner(INV_B, w) * w + 1);
+  }
+  // two Newton steps against ncdf, so that ncdf(ncdfInv(p)) matches p as closely as ncdf allows
+  for (let i = 0; i < 2; i++) x -= (ncdf(x) - p) / npdf(x);
+  return x;
+}
+
+/**
+ * Strike whose BSM spot delta (∂V/∂S) equals `delta`, all other inputs fixed.
+ * Calls need 0 < delta < e^(−qT), puts −e^(−qT) < delta < 0; otherwise no strike reaches it and this returns NaN.
+ * From Δ_C = e^(−qT) N(d1) and Δ_P = −e^(−qT) N(−d1), then solving d1 for K.
+ */
+function strikeForDelta(p, type, delta) {
+  const T = Math.max(p.T, 1e-6);
+  const s = Math.max(p.sig, 1e-6);
+  const z = ncdfInv((type === 'c' ? delta : -delta) * Math.exp(p.q * T)); // N(d1) for calls, N(−d1) for puts
+  const d1 = type === 'c' ? z : -z;
+  return p.S * Math.exp(-d1 * s * Math.sqrt(T) + (p.r - p.q + 0.5 * s * s) * T);
+}
+
 /**
  * All Greeks for a call and a put.
  * @param {{S:number, K:number, T:number, sig:number, r:number, q:number}} p  T in years; sig, r, q as decimals
@@ -107,4 +158,4 @@ function bsm(p) {
   return { c: call, p: put, d1, d2 };
 }
 
-if (typeof module !== 'undefined') module.exports = { bsm, ncdf, npdf };
+if (typeof module !== 'undefined') module.exports = { bsm, ncdf, ncdfInv, npdf, strikeForDelta };

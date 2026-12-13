@@ -14,6 +14,7 @@ The sidebar works top to bottom:
    - **Strategy**: several legs held together (see below).
 2. **What to plot**: the Greek, and which input goes on the X-axis. Only the controls that apply to the current view are shown.
 3. **Inputs**: the sliders for spot S, strike K, time to expiry T, volatility σ, rate r and dividend yield q. **Play time decay** runs T down to one day.
+   **Set strike by delta** solves for the strike K that gives a call or put a chosen delta (BSM spot delta, ∂V/∂S) and shows that option's price.
 
 The tabs above the chart pick the view:
 
@@ -28,8 +29,8 @@ The table under the chart lists every Greek at the current inputs; click a row t
 
 ### Strategy mode
 
-1. Pick a **preset** (spreads, straddle, strangle, butterfly, iron condor, calendar, collar, risk reversal, ratio, …) or build your own with **+ Add leg**. Each preset has a one-line description.
-2. Edit each leg's type (call, put or stock), quantity (+ buy, − sell), strike and days to expiry.
+1. Pick a **strategy** in the sidebar, under Position, (spreads, straddle, strangle, butterfly, iron condor, calendar, collar, risk reversal, ratio, …) or build your own with **+ Add leg**. Each preset has a one-line description.
+2. Edit each leg's type (call, put or stock), quantity (+ buy, − sell), strike and days to expiry. To pick a strike by delta, type the delta (0.25 or 25) in the leg's **Delta** column and press Enter.
 3. **Show payoff** plots the position value against spot: today (solid), at expiry (dotted) and today's cost (flat line), with the break-evens marked. Every other Greek is the sum over legs of quantity × that leg's Greek; the table breaks it down by leg.
 
 The S, σ, r and q sliders apply to every leg. The T slider sets the earliest leg's expiry, and later legs keep their gap in days.

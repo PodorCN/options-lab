@@ -41,6 +41,11 @@
               <span id="modeHint"></span>
               <button type="button" class="linkbtn" id="goLegs" hidden>Edit the legs ↓</button>
             </p>
+            <div class="grp" id="stratGrp" hidden>
+              <label class="lbl" for="presetSel">Strategy</label>
+              <select id="presetSel"></select>
+              <p class="mode-hint" id="presetDesc"></p>
+            </div>
           </div>
 
           <div class="dvd"></div>
@@ -69,6 +74,18 @@
           <!-- 3. model inputs -->
           <h2 class="sec">3. Inputs</h2>
           <div class="grp" id="sliders"></div>
+          <div class="grp" id="deltaGrp">
+            <label class="lbl" for="deltaIn">Set strike by delta</label>
+            <div class="delta-row">
+              <select id="deltaType" aria-label="Option the delta is for">
+                <option value="c">Call</option>
+                <option value="p">Put</option>
+              </select>
+              <input id="deltaIn" type="number" step="0.05" placeholder="0.25" aria-describedby="deltaMsg" />
+              <button class="btn" id="deltaBtn" type="button">Set K</button>
+            </div>
+            <p class="mode-hint" id="deltaMsg"></p>
+          </div>
           <div class="row">
             <button class="btn primary" id="playBtn" type="button">▶ Play time decay</button>
             <button class="btn" id="resetBtn" type="button">Reset</button>
@@ -107,9 +124,13 @@
             <details class="howto" open>
               <summary>How to use</summary>
               <ol>
-                <li><b>Choose a preset</b>, or build your own with <b>+ Add leg</b>.</li>
                 <li>
-                  <b>Edit each leg</b>: type, quantity (+ buy, − sell), strike and days to expiry. Any edit
+                  <b>Choose a strategy</b> in the sidebar under 1. Position, or build your own with
+                  <b>+ Add leg</b>.
+                </li>
+                <li>
+                  <b>Edit each leg</b>: type, quantity (+ buy, − sell), strike and days to expiry. To pick the
+                  strike by delta, type the delta (0.25, or 25) in the Delta column and press Enter. Any edit
                   turns the preset into Custom.
                 </li>
                 <li>
@@ -121,12 +142,10 @@
               </ol>
             </details>
             <div class="legbar">
-              <label class="lbl" for="presetSel">Preset</label>
-              <select id="presetSel"></select>
               <button class="btn" id="addLeg" type="button">+ Add leg</button>
               <button class="btn primary" id="payoffBtn" type="button">Show payoff</button>
             </div>
-            <p class="preset-desc" id="presetDesc"></p>
+
             <div class="tblwrap">
               <table class="legs">
                 <thead>
@@ -135,6 +154,7 @@
                     <th>Type</th>
                     <th>Qty (+ buy, − sell)</th>
                     <th>Strike K</th>
+                    <th>Delta (per unit)</th>
                     <th>Expiry (days)</th>
                     <th>Price per unit</th>
                     <th>Value (qty × price)</th>
